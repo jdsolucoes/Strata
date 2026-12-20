@@ -136,24 +136,65 @@ void main() {
             uint sub_per_row = uint(pc.inter) >> 6u;
             uint64_t pair_bda = dn_bda + uint64_t(rp) * uint64_t(sb_per_pair) * uint64_t(sb_b);
 
-            for (uint s = 0u; s < sb_per_pair; ++s) {
-                uint64_t sb_addr = pair_bda + uint64_t(s) * uint64_t(sb_b);
-                for (uint g = 0u; g < 4u; ++g) {
-                    uint sub_global = s * 4u + g;
-                    uint j = (g << 6u) + tid;
-                    float wv = sk_decode_elem(sb_addr, dn_code, j);
+            F32x4Buf h0_4 = F32x4Buf(hbda[0]);
+            F32x4Buf h1_4 = F32x4Buf(mm > 1 ? hbda[1] : hbda[0]);
+            F32x4Buf h2_4 = F32x4Buf(mm > 2 ? hbda[2] : hbda[0]);
+            F32x4Buf h3_4 = F32x4Buf(mm > 3 ? hbda[3] : hbda[0]);
+            uint sub = tid >> 4u;
+            uint lane16 = tid & 15u;
+
+            if (dn_code == FMT_S2) {
+                for (uint s = 0u; s < sb_per_pair; ++s) {
+                    vec4 wv = sk_decode4_s2(pair_bda + uint64_t(s) * 70ul, tid);
+                    uint sub_global = (s << 2u) + sub;
                     if (sub_global < sub_per_row) {
-                        uint k = (sub_global << 6u) + tid;
-                        a0[0] += wv * h0.d[k];
-                        if (mm > 1) a0[1] += wv * h1.d[k];
-                        if (mm > 2) a0[2] += wv * h2.d[k];
-                        if (mm > 3) a0[3] += wv * h3.d[k];
+                        uint k4 = (sub_global << 4u) + lane16;
+                        a0[0] += dot(wv, h0_4.d[k4]);
+                        if (mm > 1) a0[1] += dot(wv, h1_4.d[k4]);
+                        if (mm > 2) a0[2] += dot(wv, h2_4.d[k4]);
+                        if (mm > 3) a0[3] += dot(wv, h3_4.d[k4]);
                     } else {
-                        uint k = ((sub_global - sub_per_row) << 6u) + tid;
-                        a1[0] += wv * h0.d[k];
-                        if (mm > 1) a1[1] += wv * h1.d[k];
-                        if (mm > 2) a1[2] += wv * h2.d[k];
-                        if (mm > 3) a1[3] += wv * h3.d[k];
+                        uint k4 = ((sub_global - sub_per_row) << 4u) + lane16;
+                        a1[0] += dot(wv, h0_4.d[k4]);
+                        if (mm > 1) a1[1] += dot(wv, h1_4.d[k4]);
+                        if (mm > 2) a1[2] += dot(wv, h2_4.d[k4]);
+                        if (mm > 3) a1[3] += dot(wv, h3_4.d[k4]);
+                    }
+                }
+            } else if (dn_code == FMT_S3) {
+                for (uint s = 0u; s < sb_per_pair; ++s) {
+                    vec4 wv = sk_decode4_s3(pair_bda + uint64_t(s) * 102ul, tid);
+                    uint sub_global = (s << 2u) + sub;
+                    if (sub_global < sub_per_row) {
+                        uint k4 = (sub_global << 4u) + lane16;
+                        a0[0] += dot(wv, h0_4.d[k4]);
+                        if (mm > 1) a0[1] += dot(wv, h1_4.d[k4]);
+                        if (mm > 2) a0[2] += dot(wv, h2_4.d[k4]);
+                        if (mm > 3) a0[3] += dot(wv, h3_4.d[k4]);
+                    } else {
+                        uint k4 = ((sub_global - sub_per_row) << 4u) + lane16;
+                        a1[0] += dot(wv, h0_4.d[k4]);
+                        if (mm > 1) a1[1] += dot(wv, h1_4.d[k4]);
+                        if (mm > 2) a1[2] += dot(wv, h2_4.d[k4]);
+                        if (mm > 3) a1[3] += dot(wv, h3_4.d[k4]);
+                    }
+                }
+            } else {
+                for (uint s = 0u; s < sb_per_pair; ++s) {
+                    vec4 wv = sk_decode4(pair_bda + uint64_t(s) * uint64_t(sb_b), dn_code, tid);
+                    uint sub_global = (s << 2u) + sub;
+                    if (sub_global < sub_per_row) {
+                        uint k4 = (sub_global << 4u) + lane16;
+                        a0[0] += dot(wv, h0_4.d[k4]);
+                        if (mm > 1) a0[1] += dot(wv, h1_4.d[k4]);
+                        if (mm > 2) a0[2] += dot(wv, h2_4.d[k4]);
+                        if (mm > 3) a0[3] += dot(wv, h3_4.d[k4]);
+                    } else {
+                        uint k4 = ((sub_global - sub_per_row) << 4u) + lane16;
+                        a1[0] += dot(wv, h0_4.d[k4]);
+                        if (mm > 1) a1[1] += dot(wv, h1_4.d[k4]);
+                        if (mm > 2) a1[2] += dot(wv, h2_4.d[k4]);
+                        if (mm > 3) a1[3] += dot(wv, h3_4.d[k4]);
                     }
                 }
             }

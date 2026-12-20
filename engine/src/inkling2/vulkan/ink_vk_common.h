@@ -5,11 +5,13 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ink_vk {
@@ -59,6 +61,10 @@ struct VkContext {
     VkPhysicalDeviceMemoryProperties mem_props{};
     VkPhysicalDeviceProperties dev_props{};
     uint32_t subgroup_size = 32;
+    VkShaderStageFlags subgroup_stages = 0;
+    VkSubgroupFeatureFlags subgroup_ops = 0;
+    bool has_subgroup_arith = false;
+    bool use_subgroup_arith = false;
     uint32_t max_push_bytes = 128;
     bool has_memory_budget = false;
     bool has_fp16_alu = false;
@@ -71,16 +77,118 @@ struct VkContext {
 
     VkBuf staging{};
     std::vector<VkPipeline> owned_pipelines;
+    std::unordered_map<VkPipeline, std::string> pipe_names;
+
+    // Opt-in GPU hardware timestamp profiler (STRATA_VK_PROFILE=1; zero overhead when unset)
+    static constexpr uint32_t kMaxTsQueries = 16384;
+    bool profile_enabled = false;
+    uint32_t ts_valid_bits = 0;
+    VkQueryPool ts_pool = VK_NULL_HANDLE;
+    uint32_t ts_next = 0;
+    uint64_t ts_dropped = 0;
+    struct TsSpan { const char* name; uint32_t q0, q1; };
+    std::vector<TsSpan> ts_spans;
+    struct ProfStat { double ms = 0.0; uint64_t calls = 0; };
+    int prof_bucket = 0;  // 0 = prefill (B>1), 1 = decode (B==1)
+    bool prof_in_batch = false;
+    uint64_t prof_tokens[2] = {0, 0};
+    uint64_t prof_steps[2] = {0, 0};
+    uint64_t prof_submits[2] = {0, 0};
+    double prof_wall_ms[2] = {0.0, 0.0};
+    double prof_submit_ms[2] = {0.0, 0.0};
+    double prof_wait_ms[2] = {0.0, 0.0};
+    std::chrono::steady_clock::time_point prof_batch_t0{};
+    std::unordered_map<std::string, ProfStat> prof_stats[2];
 
     ~VkContext() { shutdown(); }
+
+    void prof_begin_batch(int n_tokens) {
+        if (!profile_enabled) return;
+        prof_bucket = (n_tokens == 1) ? 1 : 0;
+        prof_in_batch = true;
+        prof_tokens[prof_bucket] += static_cast<uint64_t>(n_tokens);
+        prof_steps[prof_bucket] += 1;
+        prof_batch_t0 = std::chrono::steady_clock::now();
+    }
+
+    void prof_end_batch() {
+        if (!profile_enabled) return;
+        prof_wall_ms[prof_bucket] += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - prof_batch_t0).count();
+        prof_in_batch = false;
+    }
+
+    void prof_collect() {
+        if (!profile_enabled || ts_spans.empty() || ts_next == 0) return;
+        std::vector<uint64_t> ts(ts_next, 0);
+        VkResult r = vkGetQueryPoolResults(
+            device, ts_pool, 0, ts_next, ts.size() * sizeof(uint64_t), ts.data(), sizeof(uint64_t),
+            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+        if (r == VK_SUCCESS) {
+            const uint64_t ts_mask = (ts_valid_bits >= 64u) ? ~0ULL : ((1ULL << ts_valid_bits) - 1ULL);
+            const double ns_to_ms = static_cast<double>(dev_props.limits.timestampPeriod) * 1e-6;
+            auto& tbl = prof_stats[prof_bucket];
+            for (const auto& sp : ts_spans) {
+                const uint64_t dt = (ts[sp.q1] - ts[sp.q0]) & ts_mask;
+                auto& st = tbl[sp.name];
+                st.ms += static_cast<double>(dt) * ns_to_ms;
+                st.calls += 1;
+            }
+        }
+        ts_spans.clear();
+        ts_next = 0;
+    }
+
+    void prof_dump() const {
+        if (!profile_enabled) return;
+        const char* bnames[2] = {"PREFILL (B>1)", "DECODE (B==1)"};
+        for (int bi = 0; bi < 2; ++bi) {
+            if (prof_stats[bi].empty()) continue;
+            std::vector<std::pair<std::string, ProfStat>> rows(prof_stats[bi].begin(), prof_stats[bi].end());
+            std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
+            double gpu_ms = 0.0;
+            for (const auto& r : rows) gpu_ms += r.second.ms;
+            const double toks = std::max<double>(1.0, static_cast<double>(prof_tokens[bi]));
+            const double wall = prof_wall_ms[bi];
+            const double cpu_other = std::max(0.0, wall - prof_wait_ms[bi] - prof_submit_ms[bi]);
+            std::fprintf(stderr,
+                         "\n[vk-profile] %s — %s (tsPeriod=%.2f ns, validBits=%u, dropped=%llu)\n"
+                         "  steps=%llu | tokens=%llu | submits=%llu\n"
+                         "  wall=%.2f ms (%.3f ms/tok) | GPU_kernels=%.2f ms (%.3f ms/tok) | "
+                         "fence_wait=%.2f ms (%.3f ms/tok) | vkSubmit=%.2f ms (%.3f ms/tok) | host/CPU=%.2f ms (%.3f ms/tok)\n",
+                         bnames[bi], device_name.c_str(),
+                         static_cast<double>(dev_props.limits.timestampPeriod), ts_valid_bits,
+                         static_cast<unsigned long long>(ts_dropped),
+                         static_cast<unsigned long long>(prof_steps[bi]),
+                         static_cast<unsigned long long>(prof_tokens[bi]),
+                         static_cast<unsigned long long>(prof_submits[bi]),
+                         wall, wall / toks,
+                         gpu_ms, gpu_ms / toks,
+                         prof_wait_ms[bi], prof_wait_ms[bi] / toks,
+                         prof_submit_ms[bi], prof_submit_ms[bi] / toks,
+                         cpu_other, cpu_other / toks);
+            std::fprintf(stderr, "  %-18s %9s %9s %9s %8s %7s\n", "kernel", "total_ms", "ms/tok", "us/call", "calls", "share");
+            for (const auto& r : rows) {
+                const double pct = gpu_ms > 0.0 ? (100.0 * r.second.ms / gpu_ms) : 0.0;
+                const double us_call = r.second.calls > 0 ? (r.second.ms * 1000.0 / static_cast<double>(r.second.calls)) : 0.0;
+                std::fprintf(stderr, "  %-18s %9.2f %9.3f %9.1f %8llu %6.1f%%\n",
+                             r.first.c_str(), r.second.ms, r.second.ms / toks, us_call,
+                             static_cast<unsigned long long>(r.second.calls), pct);
+            }
+        }
+        std::fflush(stderr);
+    }
 
     void shutdown() {
         if (device != VK_NULL_HANDLE) {
             vkDeviceWaitIdle(device);
+            prof_dump();
+            if (ts_pool != VK_NULL_HANDLE) { vkDestroyQueryPool(device, ts_pool, nullptr); ts_pool = VK_NULL_HANDLE; }
             for (VkPipeline p : owned_pipelines) {
                 if (p != VK_NULL_HANDLE) vkDestroyPipeline(device, p, nullptr);
             }
             owned_pipelines.clear();
+            pipe_names.clear();
             free_buf(staging);
             if (pipe_layout != VK_NULL_HANDLE) { vkDestroyPipelineLayout(device, pipe_layout, nullptr); pipe_layout = VK_NULL_HANDLE; }
             if (pipe_cache != VK_NULL_HANDLE) { vkDestroyPipelineCache(device, pipe_cache, nullptr); pipe_cache = VK_NULL_HANDLE; }
@@ -151,6 +259,16 @@ struct VkContext {
         dev_props = props2.properties;
         device_name = dev_props.deviceName;
         subgroup_size = sg_props.subgroupSize ? sg_props.subgroupSize : 32;
+        subgroup_stages = sg_props.supportedStages;
+        subgroup_ops = sg_props.supportedOperations;
+        has_subgroup_arith =
+            ((subgroup_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0) &&
+            ((subgroup_ops & VK_SUBGROUP_FEATURE_BASIC_BIT) != 0) &&
+            ((subgroup_ops & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0);
+        use_subgroup_arith = has_subgroup_arith;
+        if (const char* ns = std::getenv("STRATA_VK_NO_SUBGROUP"); ns && ns[0] == '1') {
+            use_subgroup_arith = false;
+        }
         max_push_bytes = dev_props.limits.maxPushConstantsSize;
 
         if (dev_props.apiVersion < VK_API_VERSION_1_2) {
@@ -223,6 +341,7 @@ struct VkContext {
             err = "Vulkan GPU " + device_name + " has no compute queue family";
             return false;
         }
+        ts_valid_bits = qfs[queue_family].timestampValidBits;
 
         float q_prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
@@ -316,6 +435,19 @@ struct VkContext {
 
         // Allocate reusable 32 MiB host staging buffer
         if (!alloc_host(kStagingChunkBytes, staging, err)) return false;
+
+        // Optional GPU hardware timestamp profiler (STRATA_VK_PROFILE=1)
+        if (const char* pe = std::getenv("STRATA_VK_PROFILE"); pe && pe[0] == '1') {
+            if (dev_props.limits.timestampPeriod > 0.0f && ts_valid_bits > 0u) {
+                VkQueryPoolCreateInfo qpci{};
+                qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+                qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+                qpci.queryCount = kMaxTsQueries;
+                if (vkCreateQueryPool(device, &qpci, nullptr, &ts_pool) == VK_SUCCESS) {
+                    profile_enabled = true;
+                }
+            }
+        }
         return true;
     }
 
@@ -467,7 +599,7 @@ struct VkContext {
         b.device_local = false;
     }
 
-    VkPipeline create_pipeline(const uint32_t* spv, size_t spv_bytes, std::string& err) {
+    VkPipeline create_pipeline(const uint32_t* spv, size_t spv_bytes, std::string& err, const char* name = nullptr) {
         VkShaderModuleCreateInfo smci{};
         smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
         smci.codeSize = spv_bytes;
@@ -496,6 +628,7 @@ struct VkContext {
             return VK_NULL_HANDLE;
         }
         owned_pipelines.push_back(pipe);
+        if (name) pipe_names[pipe] = name;
         return pipe;
     }
 
@@ -508,6 +641,11 @@ struct VkContext {
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         r = vkBeginCommandBuffer(cmd, &bi);
         if (r != VK_SUCCESS) { err = "vkBeginCommandBuffer failed: " + vk_err_str(r); return false; }
+        if (profile_enabled) {
+            vkCmdResetQueryPool(cmd, ts_pool, 0, kMaxTsQueries);
+            ts_next = 0;
+            ts_spans.clear();
+        }
         cmd_recording = true;
         return true;
     }
@@ -537,11 +675,28 @@ struct VkContext {
 
     void dispatch(VkPipeline pipe, uint32_t gx, uint32_t gy, uint32_t gz, const void* pc, uint32_t pc_size) {
         if (gx == 0 || gy == 0 || gz == 0) return;
+        bool record_ts = false;
+        uint32_t q0 = 0, q1 = 0;
+        if (profile_enabled && prof_in_batch) {
+            if (ts_next + 2 <= kMaxTsQueries) {
+                record_ts = true;
+                q0 = ts_next++;
+                q1 = ts_next++;
+                vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ts_pool, q0);
+            } else {
+                ++ts_dropped;
+            }
+        }
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
         if (pc && pc_size > 0) {
             vkCmdPushConstants(cmd, pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pc_size, pc);
         }
         vkCmdDispatch(cmd, gx, gy, gz);
+        if (record_ts) {
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ts_pool, q1);
+            auto it = pipe_names.find(pipe);
+            ts_spans.push_back({it != pipe_names.end() ? it->second.c_str() : "unknown", q0, q1});
+        }
     }
 
     void copy_buf(VkBuffer src, VkDeviceSize src_off, VkBuffer dst, VkDeviceSize dst_off, VkDeviceSize bytes) {
@@ -571,14 +726,26 @@ struct VkContext {
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cmd;
+        const auto ts0 = (profile_enabled && prof_in_batch) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         r = vkQueueSubmit(queue, 1, &si, fence);
+        if (profile_enabled && prof_in_batch) {
+            prof_submit_ms[prof_bucket] += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - ts0).count();
+            prof_submits[prof_bucket] += 1;
+        }
         if (r != VK_SUCCESS) { err = "vkQueueSubmit failed: " + vk_err_str(r); return false; }
         return true;
     }
 
     bool wait_fence(std::string& err) {
+        const auto tw0 = (profile_enabled && prof_in_batch) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         VkResult r = vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+        if (profile_enabled && prof_in_batch) {
+            prof_wait_ms[prof_bucket] += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tw0).count();
+        }
         if (r != VK_SUCCESS) { err = "vkWaitForFences failed: " + vk_err_str(r); return false; }
+        prof_collect();
         return true;
     }
 

@@ -43,12 +43,13 @@ public:
     std::string device_info() const override {
         if (!vk_ready_) return "Vulkan (uninitialized)";
         char buf[256];
-        std::snprintf(buf, sizeof(buf), "Vulkan %u.%u: %s (%.2f GiB VRAM, subgroup=%u)",
+        std::snprintf(buf, sizeof(buf), "Vulkan %u.%u: %s (%.2f GiB VRAM, subgroup=%u%s)",
                       VK_VERSION_MAJOR(ctx_.dev_props.apiVersion),
                       VK_VERSION_MINOR(ctx_.dev_props.apiVersion),
                       ctx_.device_name.c_str(),
                       static_cast<double>(ctx_.vram_total_bytes) / 1073741824.0,
-                      ctx_.subgroup_size);
+                      ctx_.subgroup_size,
+                      ctx_.use_subgroup_arith ? ", sg-arith" : ", smem-fallback");
         return std::string(buf);
     }
 
@@ -623,15 +624,16 @@ private:
         const size_t max_pairs = B * static_cast<size_t>(c_.top_k);
         const size_t max_blocks = static_cast<size_t>(max_blocks_);
 
-        return ctx_.alloc_device(B * 4, b_tok_ids_, err) &&
-               ctx_.alloc_device(B * 4, b_img_idx_, err) &&
-               ctx_.alloc_device(B * 4, b_slot_ids_, err) &&
-               ctx_.alloc_device(B * 4, b_pos_, err) &&
-               ctx_.alloc_device(B * 4, b_want_idx_, err) &&
-               ctx_.alloc_device(B * 4, b_grp_slot_, err) &&
-               ctx_.alloc_device(B * 4, b_grp_off_, err) &&
-               ctx_.alloc_device(B * 4, b_grp_cnt_, err) &&
-               ctx_.alloc_device(B * 4, b_grp_toks_, err) &&
+        // Persistent host-coherent metadata buffers eliminate per-step synchronous upload submissions.
+        return ctx_.alloc_host(B * 4, b_tok_ids_, err) &&
+               ctx_.alloc_host(B * 4, b_img_idx_, err) &&
+               ctx_.alloc_host(B * 4, b_slot_ids_, err) &&
+               ctx_.alloc_host(B * 4, b_pos_, err) &&
+               ctx_.alloc_host(B * 4, b_want_idx_, err) &&
+               ctx_.alloc_host(B * 4, b_grp_slot_, err) &&
+               ctx_.alloc_host(B * 4, b_grp_off_, err) &&
+               ctx_.alloc_host(B * 4, b_grp_cnt_, err) &&
+               ctx_.alloc_host(B * 4, b_grp_toks_, err) &&
                ctx_.alloc_device(B * D * 4, b_cur_, err) &&
                ctx_.alloc_device(B * D * 4, b_res_, err) &&
                ctx_.alloc_device(max_blocks * B * D * 4, b_blocks_, err) &&
@@ -791,6 +793,11 @@ private:
 
     bool forward_chunk(const StepBatch& batch, float* logits_out, TapCapture* taps_out, std::string& err) {
         const int B = batch.n_tokens;
+        struct ProfScope {
+            VkContext& c;
+            ProfScope(VkContext& ctx, int n) : c(ctx) { c.prof_begin_batch(n); }
+            ~ProfScope() { c.prof_end_batch(); }
+        } prof_scope(ctx_, B);
         const int D = c_.hidden;
         const int kv_dim = c_.n_kv * c_.head_dim;
         const int block_stride = max_batch_ * D;
@@ -809,7 +816,23 @@ private:
         }
         const int n_groups = static_cast<int>(grp_slot.size());
 
-        // Upload batch metadata
+        // Precompute want_logits indices & unembed tile policy so single-tile unembed can fuse into the forward submit.
+        std::vector<int32_t> want_idx;
+        if (logits_out != nullptr) {
+            want_idx.reserve(static_cast<size_t>(B));
+            for (int b = 0; b < B; ++b) if (batch.want_logits[b]) want_idx.push_back(b);
+        }
+        const int n_want = static_cast<int>(want_idx.size());
+        const int V = c_.vocab_unpadded;
+        int tile_rows = V;
+        if (ctx_.dev_props.vendorID == 0x1002u || ctx_.vram_total_bytes <= (6ULL << 30)) {
+            tile_rows = 16384;
+        }
+        if (const char* te = std::getenv("STRATA_VK_UNEMBED_TILE"); te && std::atoi(te) > 0) {
+            tile_rows = std::max(1024, std::atoi(te));
+        }
+
+        // Write batch metadata directly into persistently mapped host-coherent buffers (zero vkQueueSubmit).
         if (!ctx_.upload(b_tok_ids_, batch.token_ids.data(), B * 4, err) ||
             !ctx_.upload(b_img_idx_, batch.img_embed_idx.data(), B * 4, err) ||
             !ctx_.upload(b_slot_ids_, batch.slot_ids.data(), B * 4, err) ||
@@ -818,6 +841,14 @@ private:
             !ctx_.upload(b_grp_off_, grp_off.data(), n_groups * 4, err) ||
             !ctx_.upload(b_grp_cnt_, grp_cnt.data(), n_groups * 4, err) ||
             !ctx_.upload(b_grp_toks_, grp_toks.data(), B * 4, err)) return false;
+
+        const bool trace = (std::getenv("STRATA_VK_TRACE") && std::getenv("STRATA_VK_TRACE")[0] == '1');
+        const size_t fused_logits_b = static_cast<size_t>(n_want) * static_cast<size_t>(V) * 4u;
+        const bool fuse_unembed = (logits_out != nullptr) && (n_want > 0) && (n_want <= logits_chunk_) &&
+                                  (tile_rows >= V) && !trace && (fused_logits_b <= ctx_.staging.bytes);
+        if (fuse_unembed) {
+            if (!ctx_.upload(b_want_idx_, want_idx.data(), n_want * 4, err)) return false;
+        }
 
         int max_img_idx = -1;
         for (int b = 0; b < B; ++b) max_img_idx = std::max(max_img_idx, batch.img_embed_idx[b]);
@@ -828,8 +859,6 @@ private:
             }
             if (!ctx_.upload(b_img_emb_, batch.img_embeds, need_b, err)) return false;
         }
-
-        const bool trace = (std::getenv("STRATA_VK_TRACE") && std::getenv("STRATA_VK_TRACE")[0] == '1');
         auto trace_flush = [&](const char* tag) -> bool {
             if (!trace) return true;
             const auto t0 = std::chrono::steady_clock::now();
@@ -1348,66 +1377,78 @@ private:
         }
         if (!maybe_tap(c_.n_visits, b_h_norm_)) return false;
 
-        // Finish forward pass command buffer before unembed/download
+        for (int b = 0; b < B; ++b) {
+            slot_seq_len_[batch.slot_ids[b]] = std::max(slot_seq_len_[batch.slot_ids[b]], batch.pos[b] + 1);
+        }
+
+        // 4. Unembed + softcap + logits readback
+        if (fuse_unembed) {
+            // Single-submit fused path: chain unembed + softcap + staging copy onto the forward command buffer.
+            const auto& unemb = trunk_.at("model.llm.unembed.weight");
+            cmd_linear(b_h_norm_.bda, unemb, b_logits_.bda, n_want, V, b_want_idx_.bda, 0, V);
+            ctx_.barrier();
+            PcSoftcap pcs{b_logits_.bda, static_cast<uint32_t>(n_want * V), c_.logit_softcap, 1.0f / c_.logit_softcap};
+            ctx_.dispatch(pipes_.softcap, static_cast<uint32_t>((n_want * V + 255) / 256), 1, 1, &pcs, sizeof(pcs));
+            ctx_.barrier();
+            ctx_.copy_buf(b_logits_.buf, 0, ctx_.staging.buf, 0, fused_logits_b);
+            ctx_.barrier_host_read();
+            if (!ctx_.submit_and_wait(err)) return false;
+            std::memcpy(logits_out, ctx_.staging.mapped, fused_logits_b);
+            return true;
+        }
+
+        // Finish forward pass command buffer before tiled/multi-chunk unembed or return
         if (trace) {
             if (!trace_flush("output_norm")) return false;
         }
         if (!ctx_.submit_and_wait(err)) return false;
 
-        for (int b = 0; b < B; ++b) {
-            slot_seq_len_[batch.slot_ids[b]] = std::max(slot_seq_len_[batch.slot_ids[b]], batch.pos[b] + 1);
-        }
-
-        // 4. Unembed + softcap ONLY for want_logits rows
-        if (logits_out != nullptr) {
-            std::vector<int32_t> want_idx;
-            for (int b = 0; b < B; ++b) if (batch.want_logits[b]) want_idx.push_back(b);
-            const int n_want = static_cast<int>(want_idx.size());
-            if (n_want > 0) {
-                const auto& unemb = trunk_.at("model.llm.unembed.weight");
-                const int V = c_.vocab_unpadded;
-                const int max_w = logits_chunk_;
-                // Tile unembed into bounded row chunks on small/AMD GPUs (e.g. Polaris 2s compute ring watchdog)
-                // or when STRATA_VK_UNEMBED_TILE is set.
-                int tile_rows = V;
-                if (ctx_.dev_props.vendorID == 0x1002u || ctx_.vram_total_bytes <= (6ULL << 30)) {
-                    tile_rows = 16384;
-                }
-                if (const char* te = std::getenv("STRATA_VK_UNEMBED_TILE"); te && std::atoi(te) > 0) {
-                    tile_rows = std::max(1024, std::atoi(te));
-                }
-                for (int w0 = 0; w0 < n_want; w0 += max_w) {
-                    const int nw = std::min(max_w, n_want - w0);
-                    // Scale row tile inversely with row-batch groups ((nw+3)/4) so multi-row unembed
-                    // (e.g. --kld-eval) also stays safely below Polaris's ~2s compute ring watchdog.
-                    const int eff_tile = (tile_rows < V)
-                        ? std::max(1024, tile_rows / std::max(1, (nw + 3) / 4))
-                        : V;
-                    if (!ctx_.upload(b_want_idx_, want_idx.data() + w0, nw * 4, err)) return false;
-                    const auto tu0 = std::chrono::steady_clock::now();
-                    for (int r0 = 0; r0 < V; r0 += eff_tile) {
-                        const int rn = std::min(eff_tile, V - r0);
-                        if (!ctx_.begin_cmd(err)) return false;
-                        if (trace && r0 == 0) {
-                            std::fprintf(stderr, "[vk-trace] launching unembed nw=%d V=%d tile=%d fmt=%d...\n",
-                                         nw, V, eff_tile, unemb.fmt);
-                        }
-                        cmd_linear(b_h_norm_.bda, unemb, b_logits_.bda, nw, rn, b_want_idx_.bda, r0, V);
-                        if (r0 + rn >= V) {
+        if (logits_out != nullptr && n_want > 0) {
+            const auto& unemb = trunk_.at("model.llm.unembed.weight");
+            const int max_w = logits_chunk_;
+            for (int w0 = 0; w0 < n_want; w0 += max_w) {
+                const int nw = std::min(max_w, n_want - w0);
+                // Scale row tile inversely with row-batch groups ((nw+3)/4) so multi-row unembed
+                // (e.g. --kld-eval) also stays safely below Polaris's ~2s compute ring watchdog.
+                const int eff_tile = (tile_rows < V)
+                    ? std::max(1024, tile_rows / std::max(1, (nw + 3) / 4))
+                    : V;
+                // Safe: previous w0 iteration completed submit_and_wait before rewriting b_want_idx_.
+                if (!ctx_.upload(b_want_idx_, want_idx.data() + w0, nw * 4, err)) return false;
+                const size_t copy_b = static_cast<size_t>(nw) * static_cast<size_t>(V) * 4u;
+                const bool inline_copy = (copy_b <= ctx_.staging.bytes);
+                const auto tu0 = std::chrono::steady_clock::now();
+                for (int r0 = 0; r0 < V; r0 += eff_tile) {
+                    const int rn = std::min(eff_tile, V - r0);
+                    if (!ctx_.begin_cmd(err)) return false;
+                    if (trace && r0 == 0) {
+                        std::fprintf(stderr, "[vk-trace] launching unembed nw=%d V=%d tile=%d fmt=%d...\n",
+                                     nw, V, eff_tile, unemb.fmt);
+                    }
+                    cmd_linear(b_h_norm_.bda, unemb, b_logits_.bda, nw, rn, b_want_idx_.bda, r0, V);
+                    if (r0 + rn >= V) {
+                        ctx_.barrier();
+                        PcSoftcap pcs{b_logits_.bda, static_cast<uint32_t>(nw * V), c_.logit_softcap, 1.0f / c_.logit_softcap};
+                        ctx_.dispatch(pipes_.softcap, static_cast<uint32_t>((nw * V + 255) / 256), 1, 1, &pcs, sizeof(pcs));
+                        if (inline_copy) {
                             ctx_.barrier();
-                            PcSoftcap pcs{b_logits_.bda, static_cast<uint32_t>(nw * V), c_.logit_softcap, 1.0f / c_.logit_softcap};
-                            ctx_.dispatch(pipes_.softcap, static_cast<uint32_t>((nw * V + 255) / 256), 1, 1, &pcs, sizeof(pcs));
-                        }
-                        if (!ctx_.submit_and_wait(err)) {
-                            if (trace) std::fprintf(stderr, "[vk-trace] FAIL at unembed r0=%d: %s\n", r0, err.c_str());
-                            return false;
+                            ctx_.copy_buf(b_logits_.buf, 0, ctx_.staging.buf, 0, copy_b);
+                            ctx_.barrier_host_read();
                         }
                     }
-                    if (trace) {
-                        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tu0).count();
-                        std::fprintf(stderr, "[vk-trace] %-24s %.2f ms\n", "unembed+softcap", ms);
+                    if (!ctx_.submit_and_wait(err)) {
+                        if (trace) std::fprintf(stderr, "[vk-trace] FAIL at unembed r0=%d: %s\n", r0, err.c_str());
+                        return false;
                     }
-                    if (!ctx_.download(logits_out + static_cast<size_t>(w0) * V, b_logits_, static_cast<size_t>(nw) * V * 4, err))
+                }
+                if (trace) {
+                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tu0).count();
+                    std::fprintf(stderr, "[vk-trace] %-24s %.2f ms\n", "unembed+softcap", ms);
+                }
+                if (inline_copy) {
+                    std::memcpy(logits_out + static_cast<size_t>(w0) * V, ctx_.staging.mapped, copy_b);
+                } else {
+                    if (!ctx_.download(logits_out + static_cast<size_t>(w0) * V, b_logits_, copy_b, err))
                         return false;
                 }
             }

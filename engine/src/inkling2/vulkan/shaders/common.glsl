@@ -6,9 +6,15 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#ifndef STRATA_USE_SUBGROUP_ARITH
+#define STRATA_USE_SUBGROUP_ARITH 1
+#endif
+#if STRATA_USE_SUBGROUP_ARITH
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_basic : require
+#endif
 
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer F32x4Buf { vec4 d[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32Buf { float d[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer I32Buf { int d[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U32Buf { uint d[]; };
@@ -34,15 +40,22 @@ const int FMT_F32   = 101;
 const int FMT_BF16  = 102;
 const int FMT_F16   = 103;
 
-// Portable workgroup reductions (up to 32 subgroups per workgroup, works for SG8/16/32/64)
+// Portable workgroup reductions:
+//   STRATA_USE_SUBGROUP_ARITH=1: hardware subgroupAdd/Max/Min with zero-barrier wave64 single-subgroup
+//     fast path, cross-subgroup subgroup reduction, paired 2-channel reduction, and ping-pong single-barrier loop reduction.
+//   STRATA_USE_SUBGROUP_ARITH=0: portable Vulkan 1.2 core shared-memory binary tree fallback (works without ARITHMETIC_BIT).
+#if STRATA_USE_SUBGROUP_ARITH
+
 shared float g_wg_red[32];
+shared uint  g_wg_ured[32];
 
 float wg_sum(float v) {
     float s = subgroupAdd(v);
+    uint nsg = gl_NumSubgroups;
+    if (nsg == 1u) return s;
     if (subgroupElect()) g_wg_red[gl_SubgroupID] = s;
     barrier();
     float tot = 0.0;
-    uint nsg = gl_NumSubgroups;
     for (uint i = 0u; i < nsg; ++i) tot += g_wg_red[i];
     barrier();
     return tot;
@@ -50,14 +63,77 @@ float wg_sum(float v) {
 
 float wg_max(float v) {
     float m = subgroupMax(v);
+    uint nsg = gl_NumSubgroups;
+    if (nsg == 1u) return m;
     if (subgroupElect()) g_wg_red[gl_SubgroupID] = m;
     barrier();
     float mx = g_wg_red[0];
-    uint nsg = gl_NumSubgroups;
     for (uint i = 1u; i < nsg; ++i) mx = max(mx, g_wg_red[i]);
     barrier();
     return mx;
 }
+
+uint wg_min_u32(uint v) {
+    uint m = subgroupMin(v);
+    uint nsg = gl_NumSubgroups;
+    if (nsg == 1u) return m;
+    if (subgroupElect()) g_wg_ured[gl_SubgroupID] = m;
+    barrier();
+    uint mn = g_wg_ured[0];
+    for (uint i = 1u; i < nsg; ++i) mn = min(mn, g_wg_ured[i]);
+    barrier();
+    return mn;
+}
+
+#else
+
+#ifndef STRATA_WG_SIZE
+#define STRATA_WG_SIZE 256u
+#endif
+
+shared float g_wg_red[STRATA_WG_SIZE];
+shared uint  g_wg_ured[STRATA_WG_SIZE];
+
+float wg_sum(float v) {
+    uint tid = gl_LocalInvocationIndex;
+    g_wg_red[tid] = v;
+    barrier();
+    for (uint stride = STRATA_WG_SIZE >> 1u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) g_wg_red[tid] += g_wg_red[tid + stride];
+        barrier();
+    }
+    float tot = g_wg_red[0u];
+    barrier();
+    return tot;
+}
+
+float wg_max(float v) {
+    uint tid = gl_LocalInvocationIndex;
+    g_wg_red[tid] = v;
+    barrier();
+    for (uint stride = STRATA_WG_SIZE >> 1u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) g_wg_red[tid] = max(g_wg_red[tid], g_wg_red[tid + stride]);
+        barrier();
+    }
+    float mx = g_wg_red[0u];
+    barrier();
+    return mx;
+}
+
+uint wg_min_u32(uint v) {
+    uint tid = gl_LocalInvocationIndex;
+    g_wg_ured[tid] = v;
+    barrier();
+    for (uint stride = STRATA_WG_SIZE >> 1u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) g_wg_ured[tid] = min(g_wg_ured[tid], g_wg_ured[tid + stride]);
+        barrier();
+    }
+    uint mn = g_wg_ured[0u];
+    barrier();
+    return mn;
+}
+
+#endif
 
 // ---- Scalar Format Conversions (FP32 ALU only, zero shaderFloat16 required) ----
 
@@ -174,6 +250,158 @@ const int kS125Codebook[128] = int[128](
      0, 0, 0, 0,  2, 2, 0, 0, -2,-2, 0, 0,  0, 0, 2, 2,
      0, 0,-2,-2,  2,-2, 0, 0,  0, 0, 2,-2,  2, 0, 2, 0
 );
+
+// Wave-uniform 6-byte S_K header load: [u16 D, u8 sub0..3], returning D * (sub[s] / 255.0).
+// Every S_K superblock address is guaranteed 2-byte aligned (even sb_bytes and >=256B base alignment),
+// so one aligned 32-bit load + one aligned 16-bit load stays strictly inside [sb_addr, sb_addr + 6).
+float sk_load_sub_scale(uint64_t sb_addr, uint sub) {
+    uint d_bits;
+    uint subs;
+    if ((sb_addr & 2ul) == 0ul) {
+        uint w0 = U32Buf(sb_addr).d[0u];
+        uint h2 = uint(U16Buf(sb_addr + 4ul).d[0u]);
+        d_bits = w0 & 0xFFFFu;
+        subs = (w0 >> 16u) | (h2 << 16u);
+    } else {
+        d_bits = uint(U16Buf(sb_addr).d[0u]);
+        subs = U32Buf(sb_addr + 2ul).d[0u];
+    }
+    float D = unpackHalf2x16(d_bits).x;
+    return D * (float((subs >> (sub * 8u)) & 0xFFu) * (1.0 / 255.0));
+}
+
+// Packed 4-element S_K decoders for thread tid in [0..63] -> elements j = 4*tid + 0..3 (same sub-block tid >> 4).
+// All 4 elements share one hoisted superblock/sub-block scale and coalesce contiguous loads across the wave.
+
+vec4 sk_decode4_s2(uint64_t sb_addr, uint tid) {
+    float eff = sk_load_sub_scale(sb_addr, tid >> 4u);
+    uint b = uint(U8Buf(sb_addr + 6ul).d[tid]);
+    vec4 q = vec4(float(b & 3u), float((b >> 2u) & 3u), float((b >> 4u) & 3u), float(b >> 6u));
+    return (q - 1.5) * eff;
+}
+
+vec4 sk_decode4_s3(uint64_t sb_addr, uint tid) {
+    float eff = sk_load_sub_scale(sb_addr, tid >> 4u);
+    U8Buf pl = U8Buf(sb_addr + 6ul);
+    uint b = uint(pl.d[tid]);
+    uint hb = uint(pl.d[64u + (tid >> 1u)]);
+    uint hs = (tid & 1u) * 4u;
+    uint q0 = (b & 3u)         | (((hb >> (hs + 0u)) & 1u) << 2u);
+    uint q1 = ((b >> 2u) & 3u) | (((hb >> (hs + 1u)) & 1u) << 2u);
+    uint q2 = ((b >> 4u) & 3u) | (((hb >> (hs + 2u)) & 1u) << 2u);
+    uint q3 = (b >> 6u)        | (((hb >> (hs + 3u)) & 1u) << 2u);
+    return (vec4(float(q0), float(q1), float(q2), float(q3)) - 3.5) * eff;
+}
+
+vec4 sk_decode4_s4(uint64_t sb_addr, uint tid) {
+    float eff = sk_load_sub_scale(sb_addr, tid >> 4u);
+    uint lo16 = uint(U16Buf(sb_addr + 6ul).d[tid]);
+    vec4 q = vec4(float(lo16 & 15u), float((lo16 >> 4u) & 15u),
+                  float((lo16 >> 8u) & 15u), float(lo16 >> 12u));
+    return (q - 7.5) * eff;
+}
+
+vec4 sk_decode4_s5(uint64_t sb_addr, uint tid) {
+    float eff = sk_load_sub_scale(sb_addr, tid >> 4u);
+    uint64_t pl_addr = sb_addr + 6ul;
+    uint lo16 = uint(U16Buf(pl_addr).d[tid]);
+    uint hb = uint(U8Buf(pl_addr).d[128u + (tid >> 1u)]);
+    uint hs = (tid & 1u) * 4u;
+    uint q0 = (lo16 & 15u)         | (((hb >> (hs + 0u)) & 1u) << 4u);
+    uint q1 = ((lo16 >> 4u) & 15u) | (((hb >> (hs + 1u)) & 1u) << 4u);
+    uint q2 = ((lo16 >> 8u) & 15u) | (((hb >> (hs + 2u)) & 1u) << 4u);
+    uint q3 = (lo16 >> 12u)        | (((hb >> (hs + 3u)) & 1u) << 4u);
+    return (vec4(float(q0), float(q1), float(q2), float(q3)) - 15.5) * eff;
+}
+
+vec4 sk_decode4_s6(uint64_t sb_addr, uint tid) {
+    float eff = sk_load_sub_scale(sb_addr, tid >> 4u);
+    uint64_t pl_addr = sb_addr + 6ul;
+    uint lo16 = uint(U16Buf(pl_addr).d[tid]);
+    uint hb = uint(U8Buf(pl_addr).d[128u + tid]);
+    uint q0 = (lo16 & 15u)         | ((hb & 3u) << 4u);
+    uint q1 = ((lo16 >> 4u) & 15u) | (((hb >> 2u) & 3u) << 4u);
+    uint q2 = ((lo16 >> 8u) & 15u) | (((hb >> 4u) & 3u) << 4u);
+    uint q3 = (lo16 >> 12u)        | ((hb >> 6u) << 4u);
+    return (vec4(float(q0), float(q1), float(q2), float(q3)) - 31.5) * eff;
+}
+
+vec4 sk_decode4_s8(uint64_t sb_addr, uint tid) {
+    float eff = sk_load_sub_scale(sb_addr, tid >> 4u);
+    uint64_t pl_addr = sb_addr + 6ul;
+    uint w32;
+    if ((pl_addr & 2ul) == 0ul) {
+        w32 = U32Buf(pl_addr).d[tid];
+    } else {
+        U16Buf p16 = U16Buf(pl_addr);
+        w32 = uint(p16.d[2u * tid]) | (uint(p16.d[2u * tid + 1u]) << 16u);
+    }
+    int w = int(w32);
+    return vec4(
+        float(bitfieldExtract(w, 0, 8)),
+        float(bitfieldExtract(w, 8, 8)),
+        float(bitfieldExtract(w, 16, 8)),
+        float(bitfieldExtract(w, 24, 8))
+    ) * eff;
+}
+
+float sk_trit_val(uint v, uint rem) {
+    if (v >= 243u) return 0.0;
+    for (uint k = 0u; k < rem; ++k) v /= 3u;
+    return float(int(v % 3u) - 1);
+}
+
+vec4 sk_decode4_s15(uint64_t sb_addr, uint tid) {
+    float eff = sk_load_sub_scale(sb_addr, tid >> 4u);
+    U8Buf pl = U8Buf(sb_addr + 6ul);
+    uint j0 = tid << 2u;
+    uint g0 = j0 / 5u;
+    uint r0 = j0 - g0 * 5u;
+    uint v0 = uint(pl.d[g0]);
+    uint v1 = (r0 >= 2u) ? uint(pl.d[g0 + 1u]) : v0;
+    float t0 = sk_trit_val(v0, r0);
+    float t1 = (r0 + 1u < 5u) ? sk_trit_val(v0, r0 + 1u) : sk_trit_val(v1, r0 - 4u);
+    float t2 = (r0 + 2u < 5u) ? sk_trit_val(v0, r0 + 2u) : sk_trit_val(v1, r0 - 3u);
+    float t3 = (r0 + 3u < 5u) ? sk_trit_val(v0, r0 + 3u) : sk_trit_val(v1, r0 - 2u);
+    return vec4(t0, t1, t2, t3) * eff;
+}
+
+vec4 sk_decode4_s125(uint64_t sb_addr, uint tid) {
+    uint sub = tid >> 4u;
+    float eff = sk_load_sub_scale(sb_addr, sub);
+    U8Buf pl = U8Buf(sb_addr + 6ul);
+    uint g = tid >> 3u;
+    uint qidx = tid & 7u;
+    uint gp = g * 5u;
+    uint64_t bits40 = uint64_t(pl.d[gp])
+                    | (uint64_t(pl.d[gp + 1u]) << 8ul)
+                    | (uint64_t(pl.d[gp + 2u]) << 16ul)
+                    | (uint64_t(pl.d[gp + 3u]) << 24ul)
+                    | (uint64_t(pl.d[gp + 4u]) << 32ul);
+    uint cidx = uint((bits40 >> uint64_t(5u * qidx)) & 31ul);
+    uint fbyte = uint(pl.d[40u + (sub >> 1u)]);
+    uint fnib = ((sub & 1u) == 0u) ? (fbyte & 15u) : (fbyte >> 4u);
+    float sc = eff * (0.5 + float(fnib) * (1.0 / 15.0));
+    uint cb = cidx * 4u;
+    return vec4(
+        float(kS125Codebook[cb]),
+        float(kS125Codebook[cb + 1u]),
+        float(kS125Codebook[cb + 2u]),
+        float(kS125Codebook[cb + 3u])
+    ) * sc;
+}
+
+vec4 sk_decode4(uint64_t sb_addr, int code, uint tid) {
+    if (code == FMT_S2)    return sk_decode4_s2(sb_addr, tid);
+    if (code == FMT_S3)    return sk_decode4_s3(sb_addr, tid);
+    if (code == FMT_S6)    return sk_decode4_s6(sb_addr, tid);
+    if (code == FMT_S4)    return sk_decode4_s4(sb_addr, tid);
+    if (code == FMT_S5)    return sk_decode4_s5(sb_addr, tid);
+    if (code == FMT_S8)    return sk_decode4_s8(sb_addr, tid);
+    if (code == FMT_S1_5)  return sk_decode4_s15(sb_addr, tid);
+    if (code == FMT_S1_25) return sk_decode4_s125(sb_addr, tid);
+    return vec4(0.0);
+}
 
 // Decode 1 weight at element j in [0..255] from a super-block at 64-bit device address sb_addr.
 float sk_decode_elem(uint64_t sb_addr, int code, uint j) {

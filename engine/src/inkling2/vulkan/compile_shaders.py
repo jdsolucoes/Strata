@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 
-def compile_shader(glslc: str, src: Path, spv: Path) -> bytes:
+def compile_shader(glslc: str, src: Path, spv: Path, defines: list[str] | None = None) -> bytes:
     """Compile a single GLSL compute shader to SPIR-V bytes."""
     cmd = [
         glslc,
@@ -18,10 +18,10 @@ def compile_shader(glslc: str, src: Path, spv: Path) -> bytes:
         "-O",
         "-I",
         str(src.parent),
-        str(src),
-        "-o",
-        str(spv),
     ]
+    if defines:
+        cmd.extend(defines)
+    cmd.extend([str(src), "-o", str(spv)])
     res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if res.returncode != 0:
         sys.stderr.write(f"[compile_shaders] FAILED: {' '.join(cmd)}\n")
@@ -33,10 +33,24 @@ def compile_shader(glslc: str, src: Path, spv: Path) -> bytes:
     return spv.read_bytes()
 
 
-def ident_for(path: Path) -> str:
+def ident_for(path: Path, suffix: str = "") -> str:
     """Convert shader filename to a valid C++ identifier."""
     stem = re.sub(r"[^A-Za-z0-9_]", "_", path.stem)
-    return f"kSpv_{stem}"
+    return f"kSpv_{stem}{suffix}"
+
+
+def emit_spv_array(lines: list[str], name: str, raw: bytes, label: str) -> None:
+    if len(raw) % 4 != 0:
+        sys.stderr.write(f"[compile_shaders] {label} size not multiple of 4\n")
+        sys.exit(1)
+    words = [int.from_bytes(raw[i : i + 4], "little") for i in range(0, len(raw), 4)]
+    lines.append(f"inline constexpr uint32_t {name}[] = {{")
+    for i in range(0, len(words), 8):
+        chunk = ", ".join(f"0x{w:08x}u" for w in words[i : i + 8])
+        lines.append(f"    {chunk},")
+    lines.append("};")
+    lines.append(f"inline constexpr size_t {name}_bytes = sizeof({name});")
+    lines.append("")
 
 
 def main() -> int:
@@ -69,25 +83,20 @@ def main() -> int:
         "",
     ]
 
+    wg_re = re.compile(r"layout\s*\(\s*local_size_x\s*=\s*(\d+)")
     for src in shaders:
+        m_wg = wg_re.search(src.read_text(encoding="utf-8"))
+        wg_def = f"-DSTRATA_WG_SIZE={m_wg.group(1)}u" if m_wg else "-DSTRATA_WG_SIZE=256u"
+
+        # 1) Subgroup-arithmetic SPIR-V variant (for GPUs with VK_SUBGROUP_FEATURE_ARITHMETIC_BIT)
         spv_path = spv_dir / f"{src.stem}.spv"
-        raw = compile_shader(args.glslc, src, spv_path)
-        if len(raw) % 4 != 0:
-            sys.stderr.write(f"[compile_shaders] {spv_path} size not multiple of 4\n")
-            return 1
-        words = [
-            int.from_bytes(raw[i : i + 4], "little") for i in range(0, len(raw), 4)
-        ]
-        name = ident_for(src)
-        lines.append(f"inline constexpr uint32_t {name}[] = {{")
-        for i in range(0, len(words), 8):
-            chunk = ", ".join(f"0x{w:08x}u" for w in words[i : i + 8])
-            lines.append(f"    {chunk},")
-        lines.append("};")
-        lines.append(
-            f"inline constexpr size_t {name}_bytes = sizeof({name});"
-        )
-        lines.append("")
+        raw_sg = compile_shader(args.glslc, src, spv_path, ["-DSTRATA_USE_SUBGROUP_ARITH=1", wg_def])
+        emit_spv_array(lines, ident_for(src), raw_sg, str(spv_path))
+
+        # 2) Portable Vulkan 1.2 shared-memory tree fallback (zero GroupNonUniformArithmetic capability)
+        spv_nosg_path = spv_dir / f"{src.stem}_nosg.spv"
+        raw_nosg = compile_shader(args.glslc, src, spv_nosg_path, ["-DSTRATA_USE_SUBGROUP_ARITH=0", wg_def])
+        emit_spv_array(lines, ident_for(src, "_nosg"), raw_nosg, str(spv_nosg_path))
 
     lines.append("}  // namespace ink_vk::spv")
     lines.append("")

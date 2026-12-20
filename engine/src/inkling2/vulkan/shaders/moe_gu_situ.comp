@@ -143,19 +143,54 @@ void main() {
             uint64_t rg_bda = gu_bda + uint64_t(2 * r) * row_b;
             uint64_t ru_bda = gu_bda + uint64_t(2 * r + 1) * row_b;
 
-            for (uint s = 0u; s < n_sb; ++s) {
-                uint64_t sbg = rg_bda + uint64_t(s) * uint64_t(sb_b);
-                uint64_t sbu = ru_bda + uint64_t(s) * uint64_t(sb_b);
-                uint kbase = s << 8u;
-                for (uint g = 0u; g < 4u; ++g) {
-                    uint j = (g << 6u) + tid;
-                    float wgv = sk_decode_elem(sbg, gu_code, j);
-                    float wuv = sk_decode_elem(sbu, gu_code, j);
-                    uint k = kbase + j;
-                    float xv = x0.d[k]; ag[0] += wgv * xv; au[0] += wuv * xv;
-                    if (mm > 1) { xv = x1.d[k]; ag[1] += wgv * xv; au[1] += wuv * xv; }
-                    if (mm > 2) { xv = x2.d[k]; ag[2] += wgv * xv; au[2] += wuv * xv; }
-                    if (mm > 3) { xv = x3.d[k]; ag[3] += wgv * xv; au[3] += wuv * xv; }
+            F32x4Buf x0_4 = F32x4Buf(xbda[0]);
+            F32x4Buf x1_4 = F32x4Buf(mm > 1 ? xbda[1] : xbda[0]);
+            F32x4Buf x2_4 = F32x4Buf(mm > 2 ? xbda[2] : xbda[0]);
+            F32x4Buf x3_4 = F32x4Buf(mm > 3 ? xbda[3] : xbda[0]);
+
+            if (gu_code == FMT_S3) {
+                for (uint s = 0u; s < n_sb; ++s) {
+                    uint64_t off_s = uint64_t(s) * 102ul;
+                    vec4 wg = sk_decode4_s3(rg_bda + off_s, tid);
+                    vec4 wu = sk_decode4_s3(ru_bda + off_s, tid);
+                    uint k4 = (s << 6u) + tid;
+                    vec4 xv = x0_4.d[k4]; ag[0] += dot(wg, xv); au[0] += dot(wu, xv);
+                    if (mm > 1) { xv = x1_4.d[k4]; ag[1] += dot(wg, xv); au[1] += dot(wu, xv); }
+                    if (mm > 2) { xv = x2_4.d[k4]; ag[2] += dot(wg, xv); au[2] += dot(wu, xv); }
+                    if (mm > 3) { xv = x3_4.d[k4]; ag[3] += dot(wg, xv); au[3] += dot(wu, xv); }
+                }
+            } else if (gu_code == FMT_S2) {
+                for (uint s = 0u; s < n_sb; ++s) {
+                    uint64_t off_s = uint64_t(s) * 70ul;
+                    vec4 wg = sk_decode4_s2(rg_bda + off_s, tid);
+                    vec4 wu = sk_decode4_s2(ru_bda + off_s, tid);
+                    uint k4 = (s << 6u) + tid;
+                    vec4 xv = x0_4.d[k4]; ag[0] += dot(wg, xv); au[0] += dot(wu, xv);
+                    if (mm > 1) { xv = x1_4.d[k4]; ag[1] += dot(wg, xv); au[1] += dot(wu, xv); }
+                    if (mm > 2) { xv = x2_4.d[k4]; ag[2] += dot(wg, xv); au[2] += dot(wu, xv); }
+                    if (mm > 3) { xv = x3_4.d[k4]; ag[3] += dot(wg, xv); au[3] += dot(wu, xv); }
+                }
+            } else if (gu_code == FMT_S6) {
+                for (uint s = 0u; s < n_sb; ++s) {
+                    uint64_t off_s = uint64_t(s) * 198ul;
+                    vec4 wg = sk_decode4_s6(rg_bda + off_s, tid);
+                    vec4 wu = sk_decode4_s6(ru_bda + off_s, tid);
+                    uint k4 = (s << 6u) + tid;
+                    vec4 xv = x0_4.d[k4]; ag[0] += dot(wg, xv); au[0] += dot(wu, xv);
+                    if (mm > 1) { xv = x1_4.d[k4]; ag[1] += dot(wg, xv); au[1] += dot(wu, xv); }
+                    if (mm > 2) { xv = x2_4.d[k4]; ag[2] += dot(wg, xv); au[2] += dot(wu, xv); }
+                    if (mm > 3) { xv = x3_4.d[k4]; ag[3] += dot(wg, xv); au[3] += dot(wu, xv); }
+                }
+            } else {
+                for (uint s = 0u; s < n_sb; ++s) {
+                    uint64_t off_s = uint64_t(s) * uint64_t(sb_b);
+                    vec4 wg = sk_decode4(rg_bda + off_s, gu_code, tid);
+                    vec4 wu = sk_decode4(ru_bda + off_s, gu_code, tid);
+                    uint k4 = (s << 6u) + tid;
+                    vec4 xv = x0_4.d[k4]; ag[0] += dot(wg, xv); au[0] += dot(wu, xv);
+                    if (mm > 1) { xv = x1_4.d[k4]; ag[1] += dot(wg, xv); au[1] += dot(wu, xv); }
+                    if (mm > 2) { xv = x2_4.d[k4]; ag[2] += dot(wg, xv); au[2] += dot(wu, xv); }
+                    if (mm > 3) { xv = x3_4.d[k4]; ag[3] += dot(wg, xv); au[3] += dot(wu, xv); }
                 }
             }
         }

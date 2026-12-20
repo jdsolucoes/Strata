@@ -15,8 +15,6 @@ layout(push_constant, scalar) uniform PC {
     float route_scale;      // 8.0
 } pc;
 
-shared float s_probs[128];
-shared float s_scores[128];
 shared int s_sel_id[16];
 shared float s_sel_p[16];
 
@@ -27,34 +25,29 @@ void main() {
     F32Buf logits = F32Buf(pc.logits_bda + uint64_t(b) * uint64_t(pc.n_experts) * 4ul);
     F32Buf bias = F32Buf(pc.bias_bda);
 
+    float my_prob = 0.0;
+    float my_score = -1e38;
     if (int(e) < pc.n_experts) {
         float lg = logits.d[e];
-        float pr = 1.0 / (1.0 + exp(-lg));
-        s_probs[e] = pr;
-        s_scores[e] = pr + bias.d[e];
-    } else {
-        s_probs[e] = 0.0;
-        s_scores[e] = -1e30;
+        my_prob = 1.0 / (1.0 + exp(-lg));
+        my_score = my_prob + bias.d[e];
+    }
+
+    // Parallel top-k selection with exact lowest-index tie-breaking via wg_max + wg_min_u32
+    for (int k = 0; k < pc.top_k; ++k) {
+        float best_s = wg_max(my_score);
+        uint best_e = wg_min_u32((my_score == best_s) ? e : 0xFFFFFFFFu);
+        if (e == best_e) {
+            s_sel_id[k] = int(e);
+            s_sel_p[k] = my_prob;
+            my_score = -1e38;
+        }
     }
     barrier();
 
     if (e == 0u) {
         float wsum = 0.0;
-        for (int k = 0; k < pc.top_k; ++k) {
-            int best_e = 0;
-            float best_s = -1e38;
-            for (int i = 0; i < pc.n_experts; ++i) {
-                float sc = s_scores[i];
-                if (sc > best_s) {
-                    best_s = sc;
-                    best_e = i;
-                }
-            }
-            s_sel_id[k] = best_e;
-            s_sel_p[k] = s_probs[best_e];
-            wsum += s_probs[best_e];
-            s_scores[best_e] = -1e38;
-        }
+        for (int k = 0; k < pc.top_k; ++k) wsum += s_sel_p[k];
         float inv_w = pc.route_scale / (wsum + 1e-20);
         I32Buf out_id = I32Buf(pc.topk_idx_bda + uint64_t(b) * uint64_t(pc.top_k) * 4ul);
         F32Buf out_w = F32Buf(pc.topk_w_bda + uint64_t(b) * uint64_t(pc.top_k) * 4ul);

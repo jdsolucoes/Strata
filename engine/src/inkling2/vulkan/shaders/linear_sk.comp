@@ -37,27 +37,42 @@ void main() {
         xbda[i] = pc.x_bda + uint64_t(src_m) * uint64_t(pc.K) * 4ul;
     }
 
-    F32Buf x0 = F32Buf(xbda[0]);
-    F32Buf x1 = F32Buf(mm > 1 ? xbda[1] : xbda[0]);
-    F32Buf x2 = F32Buf(mm > 2 ? xbda[2] : xbda[0]);
-    F32Buf x3 = F32Buf(mm > 3 ? xbda[3] : xbda[0]);
+    F32x4Buf x0 = F32x4Buf(xbda[0]);
+    F32x4Buf x1 = F32x4Buf(mm > 1 ? xbda[1] : xbda[0]);
+    F32x4Buf x2 = F32x4Buf(mm > 2 ? xbda[2] : xbda[0]);
+    F32x4Buf x3 = F32x4Buf(mm > 3 ? xbda[3] : xbda[0]);
 
     uint n_sb = uint(pc.K) >> 8u;
     uint sb_b = sk_sb_bytes(pc.fmt);
     uint64_t row_bda = pc.w_bda + uint64_t(n) * uint64_t(n_sb) * uint64_t(sb_b);
 
     float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
-    for (uint s = 0u; s < n_sb; ++s) {
-        uint64_t sb_addr = row_bda + uint64_t(s) * uint64_t(sb_b);
-        uint kbase = s << 8u;
-        for (uint g = 0u; g < 4u; ++g) {
-            uint j = (g << 6u) + tid;
-            float wv = sk_decode_elem(sb_addr, pc.fmt, j);
-            uint k = kbase + j;
-            acc0 += wv * x0.d[k];
-            if (mm > 1) acc1 += wv * x1.d[k];
-            if (mm > 2) acc2 += wv * x2.d[k];
-            if (mm > 3) acc3 += wv * x3.d[k];
+    if (pc.fmt == FMT_S6) {
+        for (uint s = 0u; s < n_sb; ++s) {
+            vec4 wv = sk_decode4_s6(row_bda + uint64_t(s) * 198ul, tid);
+            uint k4 = (s << 6u) + tid;
+            acc0 += dot(wv, x0.d[k4]);
+            if (mm > 1) acc1 += dot(wv, x1.d[k4]);
+            if (mm > 2) acc2 += dot(wv, x2.d[k4]);
+            if (mm > 3) acc3 += dot(wv, x3.d[k4]);
+        }
+    } else if (pc.fmt == FMT_S8) {
+        for (uint s = 0u; s < n_sb; ++s) {
+            vec4 wv = sk_decode4_s8(row_bda + uint64_t(s) * 262ul, tid);
+            uint k4 = (s << 6u) + tid;
+            acc0 += dot(wv, x0.d[k4]);
+            if (mm > 1) acc1 += dot(wv, x1.d[k4]);
+            if (mm > 2) acc2 += dot(wv, x2.d[k4]);
+            if (mm > 3) acc3 += dot(wv, x3.d[k4]);
+        }
+    } else {
+        for (uint s = 0u; s < n_sb; ++s) {
+            vec4 wv = sk_decode4(row_bda + uint64_t(s) * uint64_t(sb_b), pc.fmt, tid);
+            uint k4 = (s << 6u) + tid;
+            acc0 += dot(wv, x0.d[k4]);
+            if (mm > 1) acc1 += dot(wv, x1.d[k4]);
+            if (mm > 2) acc2 += dot(wv, x2.d[k4]);
+            if (mm > 3) acc3 += dot(wv, x3.d[k4]);
         }
     }
 
