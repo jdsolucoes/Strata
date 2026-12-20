@@ -54,7 +54,7 @@ class SyclBackend(unittest.TestCase):
 
     def test_the_parser_accepts_sycl(self):
         src = (ROOT / "setup.py").read_text(encoding="utf-8")
-        self.assertRegex(src, r'"--backend", choices=\["cuda", "hip", "sycl"\]')
+        self.assertRegex(src, r'"--backend", choices=\["cuda", "hip", "sycl"(?:, "vulkan")?\]')
 
     def test_setup_intel_finds_the_setup_functions_it_replaces(self):
         """sycl/setup_intel.py swaps these steps; setup.py must still have them (it stops with a message otherwise)."""

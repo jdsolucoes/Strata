@@ -1193,7 +1193,7 @@ def card_note(cfg: dict, env: dict) -> str | None:
     """One plain line that ties the engine's own numbering to the person's: the engine counts the cards it is given from 0 ("GPU 0",
     "CUDA0" in its log), so a person who chose GPU 1 would read "GPU 0" and think the choice was lost.  Said only when the two differ
     (NVIDIA, numbered as nvidia-smi numbers them); None otherwise."""
-    if cfg.get("backend") == "hip" or not gpu_list(cfg):
+    if cfg.get("backend") in ("hip", "vulkan") or not gpu_list(cfg):
         return None
     mine = [x.strip() for x in str((env or {}).get("CUDA_VISIBLE_DEVICES", "")).split(",") if x.strip() != ""]
     if not mine or mine == [str(i) for i in range(len(mine))]:

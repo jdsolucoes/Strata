@@ -1568,11 +1568,115 @@ class _IntelWin:
         return out
 
 
-def gpu_reader(index=0, amd=False):
-    """The card's readings: NVML (NVIDIA), the amdgpu sysfs files with the AMD backend (#301), or IOKit's
-    IOAccelerator registry on macOS (Metal backend).  `amd` comes first: no Mac runs the HIP backend, and the
-    tests' AMD trees are read on a Mac too.  On Linux without NVML, an Intel Arc card's sysfs readings (#5353);
-    on Windows without NVML, an Intel Arc card's DXGI VRAM readings (_IntelWin)."""
+_VK_VENDORS = {
+    0x1002: "amd",
+    0x10de: "nvidia",
+    0x8086: "intel",
+}
+
+
+def parse_vulkaninfo_summary(text: str) -> list[dict]:
+    """Parse `vulkaninfo --summary` into ordered Vulkan physical device records with per-vendor ordinals.
+    Excludes software rasterizers (`PHYSICAL_DEVICE_TYPE_CPU`) unless no hardware GPU is present."""
+    raw: list[dict] = []
+    cur: dict | None = None
+    in_devices = False
+    for line in str(text or "").splitlines():
+        s = line.strip()
+        if s == "Devices:":
+            in_devices = True
+            continue
+        if not in_devices:
+            continue
+        m = re.match(r"^GPU(\d+):$", s)
+        if m:
+            if cur is not None:
+                raw.append(cur)
+            cur = {"index": int(m.group(1)), "name": "", "vendor_id": 0, "vendor": "other",
+                   "device_id": 0, "device_type": "", "api_version": "", "driver_name": "", "driver_info": ""}
+            continue
+        if cur is None or "=" not in s:
+            continue
+        k, _, v = s.partition("=")
+        k, v = k.strip(), v.strip()
+        if k == "deviceName":
+            cur["name"] = v
+        elif k == "vendorID":
+            try:
+                vid = int(v, 0)
+            except ValueError:
+                vid = 0
+            cur["vendor_id"] = vid
+            cur["vendor"] = _VK_VENDORS.get(vid, "other")
+        elif k == "deviceID":
+            try:
+                cur["device_id"] = int(v, 0)
+            except ValueError:
+                cur["device_id"] = 0
+        elif k == "deviceType":
+            cur["device_type"] = v
+        elif k == "apiVersion":
+            cur["api_version"] = v
+        elif k == "driverName":
+            cur["driver_name"] = v
+        elif k == "driverInfo":
+            cur["driver_info"] = v
+    if cur is not None:
+        raw.append(cur)
+    hw = [d for d in raw if d.get("device_type") != "PHYSICAL_DEVICE_TYPE_CPU"]
+    picked = hw if hw else raw
+    counts: dict[str, int] = {}
+    out: list[dict] = []
+    for d in picked:
+        vnd = d["vendor"]
+        vi = counts.get(vnd, 0)
+        counts[vnd] = vi + 1
+        out.append({**d, "vendor_index": vi})
+    return out
+
+
+def vulkan_gpus() -> list[dict]:
+    """Enumerate Vulkan GPUs via `vulkaninfo --summary` in exact vkEnumeratePhysicalDevices order."""
+    try:
+        done = subprocess.run(["vulkaninfo", "--summary"], capture_output=True, text=True,
+                              errors="replace", timeout=5)
+        if done.returncode != 0 and "Devices:" not in (done.stdout or ""):
+            return []
+        return parse_vulkaninfo_summary(done.stdout)
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def vulkan_reader(index=0, *, devices: list[dict] | None = None, for_monitor: bool = False):
+    """Hardware telemetry reader for Vulkan GPU `index`: maps the Vulkan physical device index to the
+    corresponding vendor reader (AMD amdgpu sysfs / ADL2, NVIDIA NVML, or Intel sysfs / DXGI) using its
+    per-vendor ordinal so mixed-vendor hosts (e.g. GPU0=AMD RX 550, GPU1=NVIDIA RTX 3060) read the right card."""
+    devs = vulkan_gpus() if devices is None else devices
+    dev = next((d for d in devs if d.get("index") == index), None)
+    if dev is None and 0 <= index < len(devs):
+        dev = devs[index]
+    if dev is not None:
+        vnd = dev.get("vendor")
+        vi = int(dev.get("vendor_index") or 0)
+        if vnd == "amd":
+            return monitor_reader(vi, amd=True) if for_monitor else gpu_reader(vi, amd=True)
+        if vnd == "nvidia":
+            return _Nvml(vi)
+        if vnd == "intel":
+            if sys.platform.startswith("linux"):
+                return _Intel(vi)
+            if os.name == "nt" and sys.platform == "win32":
+                return _IntelWin(vi)
+    return monitor_reader(index, amd=False) if for_monitor else gpu_reader(index, amd=False)
+
+
+def gpu_reader(index=0, amd=False, vulkan=False):
+    """The card's readings: NVML (NVIDIA), the amdgpu sysfs files with the AMD backend (#301), Vulkan per-vendor
+    dispatch when `vulkan=True`, or IOKit's IOAccelerator registry on macOS (Metal backend).  `amd` comes first:
+    no Mac runs the HIP backend, and the tests' AMD trees are read on a Mac too.  On Linux without NVML, an Intel
+    Arc card's sysfs readings (#5353); on Windows without NVML, an Intel Arc card's DXGI VRAM readings (_IntelWin)."""
+    if vulkan:
+        return vulkan_reader(index, for_monitor=False)
     if amd:
         return _Amd(index)
     if sys.platform == "darwin":
@@ -1589,11 +1693,13 @@ def gpu_reader(index=0, amd=False):
     return nv
 
 
-def monitor_reader(index=0, amd=False):
+def monitor_reader(index=0, amd=False, vulkan=False):
     """The Monitor's reader (Telemetry): gpu_reader's, except that with the AMD backend on Windows, where the amdgpu sysfs reader
     has nothing to read, the driver's ADL2 (#4884), and on a Mac the Apple Silicon temperature and power when STRATA_MACOS_SENSORS=1
     (AppleSensors: private calls, so only here, never in the server's VRAM checks or the drafter's sizing).  Every other caller keeps
     gpu_reader, so their decisions are unchanged."""
+    if vulkan:
+        return vulkan_reader(index, for_monitor=True)
     g = gpu_reader(index, amd)
     if sys.platform == "darwin" and not amd and hasattr(g, "attach_sensors"):
         sensors = apple_sensors()                    # None unless STRATA_MACOS_SENSORS=1
@@ -1710,10 +1816,10 @@ def windows_amd_cards(adapters=None) -> list:
     return discrete or cards
 
 
-def free_vram_mib(index=0, amd=False):
+def free_vram_mib(index=0, amd=False, vulkan=False):
     """Free VRAM of a card in MiB, or None when it cannot be read.  An integrated Intel GPU (#6448) has no VRAM of its own: its
     free memory is what the system can still give it (_Intel.shared_free), not the size less what the engine's own clients hold."""
-    g = gpu_reader(index, amd)
+    g = gpu_reader(index, amd, vulkan=vulkan)
     if not g.ok():
         return None
     if isinstance(g, _Intel) and g.integrated:
@@ -1864,19 +1970,19 @@ class Telemetry:
     ACTIVE_INTERVAL_S = 1.0
     IDLE_AFTER_S = 15.0
     IDLE_INTERVAL_S = 10.0
-    def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False):
+    def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False, vulkan=False):
         """`extra()` -> dict of more series to record each second (the server's tok/s).  `gpu_index`: the card the
         engine runs on, numbered as nvidia-smi and NVML number them (by PCI bus); `gpu_indices`: all of them when
         the model is split across several (issue #112) - the gpu_* readings are then their total (memory, power,
         PCIe traffic), mean (load) or hottest (temperature), the PCIe link fields stay card 0's, gpu_pcie_bottleneck names the
         card with the slowest link (pcie_bottleneck), and "gpus" has each card's own, its link and its power limit included.  `amd`: the
-        AMD backend's cards, numbered as HIP numbers them, read from sysfs (#301)."""
+        AMD backend's cards, numbered as HIP numbers them, read from sysfs (#301).  `vulkan`: Vulkan physical device order."""
         self.extra = extra
         self.lock = threading.Lock()
         self.now: dict = {}
         self.hist = collections.defaultdict(lambda: collections.deque(maxlen=HISTORY))
         idx = list(gpu_indices) if gpu_indices and len(gpu_indices) > 1 else [gpu_index]
-        self.gpus = [(i, monitor_reader(i, amd)) for i in idx]
+        self.gpus = [(i, monitor_reader(i, amd, vulkan=vulkan)) for i in idx]
         self.gpus = [(i, g) for i, g in self.gpus if g.ok()] or self.gpus[:1]
         self.gpu = self.gpus[0][1]
         try:

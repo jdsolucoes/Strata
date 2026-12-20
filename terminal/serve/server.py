@@ -4505,6 +4505,8 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         if sycl_cards:
             env["ZE_AFFINITY_MASK"] = ",".join(str(i) for i in sycl_cards)
             env.setdefault("ONEAPI_DEVICE_SELECTOR", "level_zero:gpu")
+    elif cfg.get("backend") == "vulkan":             # Vulkan: device selection is passed directly via `--gpu <vk_index>`, never CUDA_VISIBLE_DEVICES
+        pass
     elif hip_visible(cfg) and cfg.get("backend") == "hip":   # AMD: numbered as HIP numbers them (hip_visible)
         env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in hip_visible(cfg))
     elif gpu_list(cfg):                              # issue #51: the GPU(s) to run on, numbered as nvidia-smi does; CUDA's
@@ -5364,7 +5366,9 @@ class Service:
         telemetry.free_vram_mib; None when it can't be read (then nothing is refused)."""
         try:
             from serve.telemetry import free_vram_mib
-            return free_vram_mib(int(getattr(self, "gpu_index", 0) or 0), amd=getattr(self, "backend", None) == "hip")
+            return free_vram_mib(int(getattr(self, "gpu_index", 0) or 0),
+                                 amd=getattr(self, "backend", None) == "hip",
+                                 vulkan=getattr(self, "backend", None) == "vulkan")
         except Exception:
             return None
 
@@ -5775,7 +5779,8 @@ class Service:
                                                     "prefill_tok_s_mean": self._prefill_tok_s_mean()},
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
-                                       amd=getattr(self, "backend", None) == "hip")
+                                       amd=getattr(self, "backend", None) == "hip",
+                                       vulkan=getattr(self, "backend", None) == "vulkan")
             if getattr(self, "engine", None) is not None and hasattr(self.engine, "gpu_busy"):
                 # #1317 / #6473: the quick frozen-engine check does not end an engine whose GPU is busy (a long prompt
                 # chunk on a slow card, or one active stage of a multi-GPU split, keeps a GPU at work while the host sleeps)

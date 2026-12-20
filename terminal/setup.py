@@ -5578,6 +5578,84 @@ def amd_gpus(sysfs="/sys"):
     return found
 
 
+def vulkan_gpus() -> list[dict]:
+    """Vulkan 1.2+ GPUs in vkEnumeratePhysicalDevices order, enriched with VRAM size (GiB) from
+    amdgpu sysfs / NVML / telemetry when available."""
+    try:
+        from serve import telemetry as _tel
+    except Exception:                                   # noqa: BLE001
+        return []
+    devs = _tel.vulkan_gpus()
+    if not devs:
+        return []
+    amd_list = amd_gpus()
+    nv_list = gpus()
+    out: list[dict] = []
+    for d in devs:
+        vnd = d.get("vendor", "other")
+        vi = int(d.get("vendor_index") or 0)
+        vram = 0.0
+        arch = d.get("driver_name") or "vulkan"
+        if vnd == "amd" and vi < len(amd_list):
+            vram = float(amd_list[vi].get("vram_gb") or 0.0)
+            arch = amd_list[vi].get("arch") or arch
+        elif vnd == "nvidia" and vi < len(nv_list):
+            vram = float(nv_list[vi].get("vram_gb") or 0.0)
+            arch = nv_list[vi].get("arch") or arch
+        if vram <= 0.0:
+            try:
+                rdr = _tel.gpu_reader(d["index"], vulkan=True)
+                if rdr.ok():
+                    mt = (rdr.read() or {}).get("mem_total")
+                    if mt:
+                        vram = float(mt) / (2 ** 30)
+            except Exception:                           # noqa: BLE001
+                pass
+        out.append({
+            **d,
+            "vram_gb": vram,
+            "arch": arch,
+            "driver": d.get("driver_info") or d.get("driver_name") or "vulkan",
+        })
+    return out
+
+
+def vulkan_inkling_exe() -> Path | None:
+    """Locate an existing local Vulkan-enabled `strata-inkling` binary."""
+    exe_name = inkling_family.EXE
+    repo_root = ROOT.parent
+    for cand in (
+        repo_root / "build-vk" / exe_name,
+        repo_root / "build-vk-root" / "src" / "inkling2" / exe_name,
+        ROOT / "engine-vulkan" / exe_name,
+        ROOT / "build-vk" / exe_name,
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def build_vulkan_inkling(a) -> Path:
+    """Return a local Vulkan-enabled `strata-inkling` binary, building it from engine/src/inkling2 if needed."""
+    existing = vulkan_inkling_exe()
+    if existing is not None and not getattr(a, "rebuild", False):
+        return existing
+    src = ROOT.parent / "engine" / "src" / "inkling2"
+    if not (src / "vulkan" / "CMakeLists.txt").is_file():
+        fail("Vulkan Inkling-2-Mini engine sources not found", f"expected {src / 'vulkan' / 'CMakeLists.txt'}")
+    bdir = ROOT.parent / "build-vk"
+    cmake_exe = shutil.which("cmake")
+    if not cmake_exe:
+        fail("cmake is required to build the Vulkan Inkling-2-Mini engine", "install cmake and glslc (shaderc) and re-run")
+    gen = ["-G", "Ninja"] if shutil.which("ninja") else []
+    run([cmake_exe, "-S", str(src), "-B", str(bdir), *gen, "-DSTRATA_ENABLE_VULKAN=ON", "-DSTRATA_BUILD_TESTS=OFF"])
+    run([cmake_exe, "--build", str(bdir), "--target", "strata-inkling", "-j"])
+    built = bdir / inkling_family.EXE
+    if not built.is_file():
+        fail("Vulkan build finished without producing strata-inkling", f"expected {built}")
+    return built
+
+
 def amd_problem(g):
     if g["arch"] not in AMD_ARCHS:
         return (f"not supported - Strata's AMD backend runs on {AMD_CARDS} only, this is {g['arch']}"
@@ -9462,13 +9540,25 @@ def _start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open
                       and amd_problem(x) is None), None)
             if g is not None:
                 ok(f"GPU: {g['name']} ({g['vram_gb']:.0f} GB, AMD)")
+    elif cfg.get("backend") == "vulkan":
+        vk = vulkan_gpus()
+        if isinstance(gpu, list):
+            warn("multi-GPU Vulkan is not supported yet; using the first card")
+            gpu = gpu[0] if gpu else None
+        if gpu is not None:
+            cmd += ["--gpu", str(gpu)]
+        found = []
+        use = gpu if gpu is not None else cfg.get("gpu")
+        g = next((x for x in vk if x["index"] == use), None) if use is not None else (vk[0] if vk else None)
+        if g is not None:
+            ok(f"GPU: {g['name']} ({g['vram_gb']:.1f} GB, Vulkan/{g.get('driver_name', 'vk')})")
     else:
         found = gpus()
         global OLD_GPUS                                # Pascal / Volta: named on this start, or this model's CUDA 12 engine
         OLD_GPUS = OLD_GPUS or old_gpus_opt_in(found, gpu if isinstance(gpu, list) else [gpu] if gpu is not None else
                                                cfg.get("gpu") if isinstance(cfg.get("gpu"), list) else [cfg.get("gpu")],
                                                12 if config_toolkit(cfg) == 12 else None, ling=cfg.get("arch") == "ling32", qwen4=cfg.get("arch") == qwen4_family.ARCH)
-    if cfg.get("backend") == "hip":
+    if cfg.get("backend") in ("hip", "vulkan"):
         pass
     elif isinstance(gpu, list):                        # --gpus: saved, this model runs on these cards from now on
         check_gpus(gpu, found, yes=yes, named=True)
@@ -15096,8 +15186,9 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
         fail(f"{fam['title']} has no {a.model} model file", "choose one of: " + ", ".join(names))
     vram_gib, ram_gib, unified, igpu, arch = inkling_pc(gpu, ram)
     multi_cards = _multi_gpu_cards(multi, gpu, hip, amd) if not unified else []
-    is_cuda_ink = not hip and getattr(a, "backend", None) != "sycl" and sys.platform != "darwin"
-    ink_gpus = multi_cards[:(4 if is_cuda_ink else 2)] if len(multi_cards) >= 2 else []
+    is_vk_ink = getattr(a, "backend", None) == "vulkan"
+    is_cuda_ink = not hip and getattr(a, "backend", None) not in ("sycl", "vulkan") and sys.platform != "darwin"
+    ink_gpus = [] if is_vk_ink else (multi_cards[:(4 if is_cuda_ink else 2)] if len(multi_cards) >= 2 else [])
     mgpu_flags = inkling_fit.multi_gpu_flags(ink_gpus, windows=WIN) if (is_cuda_ink and len(ink_gpus) >= 2) else (["--gpus", "2"] if len(ink_gpus) >= 2 else [])
     use_ink_ls = "--layer-split" in mgpu_flags
     if len(ink_gpus) >= 2:
@@ -15110,7 +15201,7 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     vision = a.vision not in ("no", "none")
     want_ctx = a.context or inkling_family.DEFAULT_CONTEXT
     plan_extra = inkling_plan_extra(gpu) if not unified else {}
-    plan_extra["backend"] = "hip" if hip else ("sycl" if getattr(a, "backend", None) == "sycl" else ("metal" if sys.platform == "darwin" else "cuda"))
+    plan_extra["backend"] = "hip" if hip else ("vulkan" if is_vk_ink else ("sycl" if getattr(a, "backend", None) == "sycl" else ("metal" if sys.platform == "darwin" else "cuda")))
     rec = inkling_fit.recommend(vram_gib, ram_gib, unified, want_ctx, vision, igpu=igpu, arch=arch, **plan_extra)
     if not a.context:       # no context named: 128K, or the largest size of the bucket list that fits this machine's memory (owner, 2026-12-02)
         dc = inkling_fit.default_context(rec["build"], vram_gib, ram_gib, bool(rec.get("unified", unified)), vision=vision, **plan_extra)
@@ -15202,11 +15293,18 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     step(4, "the Inkling-2-Mini engine")
     SHAPE_ENGINE.clear()
     SHAPE_ENGINE["shape"], SHAPE_ENGINE["title"] = inkling_family.SHAPE, fam["title"]
-    llama, eng, meta, lib_dirs, gpu, _vision = engine_step(a, gpu, hip, amd, cuda_tk, "none")
-    engine_program = None
-    if meta.get("component") != "missing":
-        engine_program = Path(eng) / inkling_family.EXE
-        ok(f"engine: {engine_program}")
+    if is_vk_ink:
+        engine_program = build_vulkan_inkling(a)
+        eng = engine_program.parent
+        meta = {"component": "local-vulkan"}
+        lib_dirs = []
+        ok(f"engine (Vulkan 1.2): {engine_program}")
+    else:
+        llama, eng, meta, lib_dirs, gpu, _vision = engine_step(a, gpu, hip, amd, cuda_tk, "none")
+        engine_program = None
+        if meta.get("component") != "missing":
+            engine_program = Path(eng) / inkling_family.EXE
+            ok(f"engine: {engine_program}")
 
     if local_src:
         step(5, f"using local {fam['title']} files")
@@ -15249,17 +15347,21 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
         ok(f"tokenizer: {tokdir}")
 
     step(7, "writing the start script")
-    ink_backend = "hip" if hip else ("metal" if sys.platform == "darwin" else ("sycl" if getattr(a, "backend", None) == "sycl" else "cuda"))
+    ink_backend = "hip" if hip else ("vulkan" if is_vk_ink else ("metal" if sys.platform == "darwin" else ("sycl" if getattr(a, "backend", None) == "sycl" else "cuda")))
     # Drafting is DFlash 2 and nothing else, and needs its file beside the model (no file = no drafter). It follows a measured probe at the first start of this placement
     # ("auto", inkling_probe.py) unless the person asked (--drafter dflash2 / off). A slightly different answer is accepted, a loss in speed is not (owner, 11-23).
-    drafting_mode = "off" if (not want_drafter or sidecar is None) else (
+    if is_vk_ink:
+        want_drafter = False
+    drafting_mode = "off" if (not want_drafter or sidecar is not None) else (
         inkling_family.DEFAULT_DRAFTER if drafter_asked in ("dflash2", "dspark") else inkling_family.default_drafting(ink_backend))
     with custom_build(inkling_fit, model, a) as fit_build:
         placed = inkling_fit.place(fit_build, vram_gib, ram_gib, unified, ctx, bool(vision and vision_path is not None), parallel=par, dspark=(drafting_mode != "off"), **{**plan_extra, "backend": ink_backend, **inkling_plan_kv(a, ink_backend)})
     args = ["--native", str(model_file), "--max-context", str(ctx)]
+    if is_vk_ink:
+        args += ["--gpu", str(gpu["index"])]
     kv_asked = str(getattr(a, "kv", None) or "").strip().lower()
     if kv_asked in ("fp16", "fp8", "k8v8", "k8v4"):
-        if ink_backend in ("hip", "metal", "sycl") and kv_asked in ("k8v4", "k8v8"):
+        if ink_backend in ("hip", "metal", "sycl", "vulkan") and kv_asked in ("k8v4", "k8v8"):
             warn(f"--kv {kv_asked} is not supported for {fam['title']} on {ink_backend}; using --kv fp8 instead")
             kv_asked = "fp8"
         args += ["--kv", kv_asked]
@@ -15274,10 +15376,10 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
         args += mgpu_flags
     if not unified and len(ink_gpus) < 2:
         args += inkling_expert_flags(placed, ram_free_gib=plan_extra.get("ram_free_gib"), backend=ink_backend)
-        if placed.get("ssd_gb", 0.0) > 0.05:
+        if not is_vk_ink and placed.get("ssd_gb", 0.0) > 0.05:
             args += ["--ssd-experts"]
     cfg = {
-        "exe": engine_exe(eng),
+        "exe": str(engine_program) if is_vk_ink else engine_exe(eng),
         "args": args,
         "cwd": str(ROOT),
         "tokenizer": str(tokdir),
@@ -15294,6 +15396,8 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
         cfg["layer_split"] = "auto"
     if hip:
         cfg["backend"] = "hip"
+    elif is_vk_ink:
+        cfg["backend"] = "vulkan"
     elif sys.platform == "darwin":
         cfg["backend"] = "metal"
     elif a.backend == "sycl":
@@ -16570,10 +16674,11 @@ def main() -> int:
     ap.add_argument("--kv-streaming", choices=["auto", "on", "off"], default="auto",
                     help="from a 64K context: keep the KV cache in RAM and only the attention's window in VRAM (more "
                          "experts fit on the GPU); auto: when the RAM has room for it")
-    ap.add_argument("--backend", choices=["cuda", "hip", "sycl"],
+    ap.add_argument("--backend", choices=["cuda", "hip", "sycl", "vulkan"],
                     help="cuda = NVIDIA (default), hip = AMD RX 7900 / 7800 / 7700 XT, RX 9060 XT / 9070 / AI PRO R9700 on "
                          "Linux or Windows (chosen by itself when the PC has no NVIDIA card Strata can use), "
-                         "sycl = Intel Arc, EXPERIMENTAL: Linux, built from source (docs/INTEL_ARC.md)")
+                         "sycl = Intel Arc, EXPERIMENTAL: Linux, built from source (docs/INTEL_ARC.md), "
+                         "vulkan = EXPERIMENTAL Vulkan 1.2 compute backend for Inkling-2-Mini on Linux (AMD Polaris/RDNA, NVIDIA, Intel)")
     ap.add_argument("--skip-build", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
     if a.output == "jsonl":
@@ -16844,7 +16949,48 @@ def main() -> int:
         if a.check and not hip:
             say(f"  (the AMD card: {'START-HERE.bat' if WIN else './setup.sh'} --backend hip)")
     cuda_tk = 13                                       # NVIDIA: the toolkit of this model's engine (cuda_choice)
-    if hip:                                            # AMD: compiled here; Windows: ready-made
+    if a.backend == "vulkan":
+        if not sys.platform.startswith("linux"):
+            fail("--backend vulkan is currently supported on Linux only")
+        if a.family and a.family not in INKLING_FAMILIES:
+            fail(f"--backend vulkan currently supports --family inkling-2-mini only (got --family {a.family})",
+                 "run: ./setup.sh --backend vulkan --family inkling-2-mini")
+        if not a.family:
+            a.family = inkling_family.FAMILY
+        vk_cards = vulkan_gpus()
+        say("  Your Vulkan GPUs:" if vk_cards else "  No Vulkan GPU found (vulkaninfo --summary returned none).")
+        for g in vk_cards:
+            say(f"    GPU {g['index']}: {g['name']}, {g['vram_gb']:.1f} GB VRAM ({g.get('driver_name', 'vk')}, Vulkan {g.get('api_version', '?')}) - can be used")
+        if not vk_cards:
+            fail("no Vulkan GPU found", "install Vulkan drivers and vulkan-tools (vulkaninfo) and re-run")
+        if a.gpus:
+            warn("multi-GPU Vulkan is not supported yet; using the first requested GPU")
+            first_idx = int(str(a.gpus).split(",")[0].strip()) if str(a.gpus).split(",")[0].strip().isdigit() else vk_cards[0]["index"]
+            a.gpu = first_idx
+            a.gpus = None
+        if a.gpu is not None:
+            gpu = next((g for g in vk_cards if g["index"] == a.gpu), None)
+            if gpu is None:
+                fail(f"Vulkan GPU {a.gpu} not found", "use one of: " + ", ".join(f"--gpu {g['index']}" for g in vk_cards))
+        elif len(vk_cards) == 1:
+            gpu = vk_cards[0]
+        else:
+            best = max(vk_cards, key=lambda g: g.get("vram_gb", 0.0))
+            if a.yes or a.check:
+                gpu = best
+            else:
+                say()
+                for i, g in enumerate(vk_cards, 1):
+                    rec_tag = "   (recommended)" if g["index"] == best["index"] else ""
+                    say(f"  {i}) GPU {g['index']}: {g['name']} ({g['vram_gb']:.1f} GB VRAM){rec_tag}")
+                pick_i = int(ask("Which Vulkan GPU?", [str(i) for i in range(1, len(vk_cards) + 1)],
+                                 str(vk_cards.index(best) + 1), a.yes)) - 1
+                gpu = vk_cards[pick_i]
+        gpu = {**gpu, "count": len(vk_cards)}
+        multi = []
+        a.gpu = gpu["index"]
+        ok(f"GPU: {gpu['name']}, {gpu['vram_gb']:.1f} GB VRAM (Vulkan/{gpu.get('driver_name', 'vk')}, GPU {gpu['index']})")
+    elif hip:                                          # AMD: compiled here; Windows: ready-made
         say("  Your AMD GPUs:" if amd else "  No AMD GPU found (" + ("Windows lists no AMD display adapter)." if WIN
                                                                    else "the amdgpu driver's KFD topology is empty)."))
         for g in amd:
@@ -16866,7 +17012,9 @@ def main() -> int:
                         "empty: ROCm cannot use it yet (docs/STRIX_HALO.md: the amdgpu driver and /dev/kfd access, "
                         "your user in the render and video groups)")
         if not usable:
-            fail("no AMD GPU Strata can use", f"the AMD backend runs on {AMD_CARDS}")
+            vk_hint = ("; for older AMD GPUs (e.g. Polaris/gfx803) on Linux, try: ./setup.sh --backend vulkan --family inkling-2-mini"
+                       if not WIN and any(v.get("vendor") == "amd" for v in vulkan_gpus()) else "")
+            fail("no AMD GPU Strata can use", f"the AMD backend runs on {AMD_CARDS}{vk_hint}")
         if a.gpus:                                     # a layer split / expert-parallel across these cards (roles: Main is last)
             chosen = amd_parse_gpus(a.gpus, amd)
             gpu = chosen[-1] if getattr(a, "_roles", None) else chosen[0]
@@ -16960,7 +17108,8 @@ def main() -> int:
         warn(page_file_advice(pf, page_file_setting()))
     ok(f"CPU: {cpu} ({'ARM64' if is_arm64() else 'AVX-512' if avx512 else 'AVX2' if avx2 else 'no AVX2'})")
     # (a unified-memory GPU - a DGX Spark's GB10 - is on the CPU's own link, not PCIe: nvidia-smi's "1.0 x1" there means nothing)
-    link = None if hip or gpu.get("uma") else pcie_link(int(gpu.get("index", 0)))
+    link = (None if hip or gpu.get("uma") or (a.backend == "vulkan" and gpu.get("vendor") != "nvidia")
+            else pcie_link(int(gpu.get("vendor_index", 0)) if a.backend == "vulkan" else int(gpu.get("index", 0))))
     if link is not None:
         line, problem = pcie_lines(link)
         ok(line)

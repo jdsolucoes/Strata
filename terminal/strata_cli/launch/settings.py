@@ -55,8 +55,8 @@ INKLING_KV_MODES_SAFE = ("fp16", "fp8")        # #6681: HIP/Metal/SYCL support f
 
 
 def inkling_kv_modes(backend: str | None = None) -> tuple[str, ...]:
-    """KV cache formats supported by strata-inkling for `backend` (fp16/fp8 on HIP/Metal/SYCL; fp16/fp8/k8v8/k8v4 on CUDA)."""
-    return INKLING_KV_MODES_SAFE if str(backend or "").strip().lower() in ("hip", "metal", "sycl") else INKLING_KV_MODES_CUDA
+    """KV cache formats supported by strata-inkling for `backend` (fp16/fp8 on HIP/Metal/SYCL/Vulkan; fp16/fp8/k8v8/k8v4 on CUDA)."""
+    return INKLING_KV_MODES_SAFE if str(backend or "").strip().lower() in ("hip", "metal", "sycl", "vulkan") else INKLING_KV_MODES_CUDA
 
 
 def safe_inkling_kv(kv: str | None, backend: str | None = None) -> tuple[str | None, bool]:

@@ -271,10 +271,13 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     # child_env() exposes GPUs in Helper..Main order, so local ordinal N-1 is Main and 0..N-2 are Helpers;
     # strata-inkling puts gpu_ids[0] as primary GPU, so pass Main first (`1,0`, `2,0,1`, `3,0,1,2`).
     from serve.server_parts.engines import gpu_list
-    n_gpus = len(gpu_list(cfg))
-    is_cuda = cfg.get("backend") not in ("hip", "sycl", "metal", "cpu")
+    cards = gpu_list(cfg)
+    n_gpus = len(cards)
+    is_cuda = cfg.get("backend") not in ("hip", "sycl", "metal", "cpu", "vulkan")
     mine_flags = {str(a) for a in (mine or ()) if str(a).startswith("--")}
-    if n_gpus >= 2:
+    if cfg.get("backend") == "vulkan" and n_gpus >= 1 and "--gpu" not in args and "--gpu" not in mine_flags:
+        args += ["--gpu", str(cards[0])]
+    if n_gpus >= 2 and cfg.get("backend") != "vulkan":
         max_g = 4 if is_cuda else 2
         local_spec = _local_gpu_ordinals(n_gpus, max_g)
         if "--gpus" not in args:
