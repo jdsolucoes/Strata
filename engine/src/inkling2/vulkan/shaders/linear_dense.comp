@@ -1,0 +1,102 @@
+// linear_dense.comp - Dense linear Y[M, N] = X[M, K] @ W[N, K]^T for F32 / BF16 / F16 / Q8_ROW
+// Grid: (N, ceil(M / 4), 1), local_size_x = 64 (1 output row x up to 4 tokens per workgroup).
+#version 460
+#include "common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t x_bda;      // [M, K] float32 (or indexed via row_idx_bda if != 0)
+    uint64_t w_bda;      // [N, K] in fmt (for Q8_ROW: [W_rows_total] f32 scales + [W_rows_total, K] int8)
+    uint64_t y_bda;      // [M, y_stride] float32
+    uint64_t row_idx_bda;// optional [M] int32 indices into x_bda (0 = contiguous 0..M-1)
+    int M;
+    int N;
+    int K;
+    int fmt;
+    int W_rows_total;
+    int row_off;
+    int y_stride;
+} pc;
+
+void main() {
+    int n_loc = int(gl_WorkGroupID.x);
+    int t0 = int(gl_WorkGroupID.y) * 4;
+    if (n_loc >= pc.N || t0 >= pc.M) return;
+    int n = pc.row_off + n_loc;
+
+    uint tid = gl_LocalInvocationID.x;
+    int mm = min(4, pc.M - t0);
+
+    uint64_t xbda[4];
+    for (int i = 0; i < mm; ++i) {
+        int src_m = t0 + i;
+        if (pc.row_idx_bda != 0ul) {
+            I32Buf ridx = I32Buf(pc.row_idx_bda);
+            src_m = ridx.d[uint(t0 + i)];
+        }
+        xbda[i] = pc.x_bda + uint64_t(src_m) * uint64_t(pc.K) * 4ul;
+    }
+
+    F32Buf x0 = F32Buf(xbda[0]);
+    F32Buf x1 = F32Buf(mm > 1 ? xbda[1] : xbda[0]);
+    F32Buf x2 = F32Buf(mm > 2 ? xbda[2] : xbda[0]);
+    F32Buf x3 = F32Buf(mm > 3 ? xbda[3] : xbda[0]);
+
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+
+    if (pc.fmt == FMT_BF16) {
+        U16Buf w = U16Buf(pc.w_bda + uint64_t(n) * uint64_t(pc.K) * 2ul);
+        for (uint k = tid; k < uint(pc.K); k += 64u) {
+            float wv = bf16_to_f32(w.d[k]);
+            acc0 += wv * x0.d[k];
+            if (mm > 1) acc1 += wv * x1.d[k];
+            if (mm > 2) acc2 += wv * x2.d[k];
+            if (mm > 3) acc3 += wv * x3.d[k];
+        }
+    } else if (pc.fmt == FMT_F32) {
+        F32Buf w = F32Buf(pc.w_bda + uint64_t(n) * uint64_t(pc.K) * 4ul);
+        for (uint k = tid; k < uint(pc.K); k += 64u) {
+            float wv = w.d[k];
+            acc0 += wv * x0.d[k];
+            if (mm > 1) acc1 += wv * x1.d[k];
+            if (mm > 2) acc2 += wv * x2.d[k];
+            if (mm > 3) acc3 += wv * x3.d[k];
+        }
+    } else if (pc.fmt == FMT_F16) {
+        U16Buf w = U16Buf(pc.w_bda + uint64_t(n) * uint64_t(pc.K) * 2ul);
+        for (uint k = tid; k < uint(pc.K); k += 64u) {
+            float wv = fp16_to_f32(w.d[k]);
+            acc0 += wv * x0.d[k];
+            if (mm > 1) acc1 += wv * x1.d[k];
+            if (mm > 2) acc2 += wv * x2.d[k];
+            if (mm > 3) acc3 += wv * x3.d[k];
+        }
+    } else if (pc.fmt == FMT_Q8ROW) {
+        F32Buf sc = F32Buf(pc.w_bda);
+        I8Buf qs = I8Buf(pc.w_bda + uint64_t(pc.W_rows_total) * 4ul + uint64_t(n) * uint64_t(pc.K));
+        float row_sc = sc.d[uint(n)];
+        for (uint k = tid; k < uint(pc.K); k += 64u) {
+            float wv = float(int(qs.d[k])) * row_sc;
+            acc0 += wv * x0.d[k];
+            if (mm > 1) acc1 += wv * x1.d[k];
+            if (mm > 2) acc2 += wv * x2.d[k];
+            if (mm > 3) acc3 += wv * x3.d[k];
+        }
+    }
+
+    float s0 = wg_sum(acc0);
+    if (tid == 0u) F32Buf(pc.y_bda + uint64_t(t0) * uint64_t(pc.y_stride) * 4ul).d[uint(n)] = s0;
+    if (mm > 1) {
+        float s1 = wg_sum(acc1);
+        if (tid == 0u) F32Buf(pc.y_bda + uint64_t(t0 + 1) * uint64_t(pc.y_stride) * 4ul).d[uint(n)] = s1;
+    }
+    if (mm > 2) {
+        float s2 = wg_sum(acc2);
+        if (tid == 0u) F32Buf(pc.y_bda + uint64_t(t0 + 2) * uint64_t(pc.y_stride) * 4ul).d[uint(n)] = s2;
+    }
+    if (mm > 3) {
+        float s3 = wg_sum(acc3);
+        if (tid == 0u) F32Buf(pc.y_bda + uint64_t(t0 + 3) * uint64_t(pc.y_stride) * 4ul).d[uint(n)] = s3;
+    }
+}

@@ -176,7 +176,9 @@ static inline int cmd_tail_kl(const std::string& model_path, const std::string& 
     InkModelFile mf;
     if (!mf.open(model_path, err, false, bopts.dspark_path)) { fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
     auto backend = make_default_backend(force_cpu, &bopts);
-    if (!backend->init(mf, bopts, err) || !backend->alloc_slot(0, bopts.max_ctx, bopts.kv_dtype, err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
+    if (!backend->init(mf, bopts, err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
+    const int eff_ctx = (backend->effective_max_ctx() > 0) ? backend->effective_max_ctx() : bopts.max_ctx;
+    if (!backend->alloc_slot(0, eff_ctx, bopts.kv_dtype, err)) { fprintf(stderr, "alloc_slot: %s\n", err.c_str()); return 1; }
     const int V = mf.m.c.vocab_unpadded;
     size_t max_len = 0;
     for (const auto& s : seqs) max_len = std::max(max_len, s.ids.size());
@@ -306,7 +308,9 @@ static inline int cmd_tail_gen(const std::string& model_path, const std::string&
     InkModelFile mf;
     if (!mf.open(model_path, err, false, bopts.dspark_path)) { fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
     auto backend = make_default_backend(force_cpu, &bopts);
-    if (!backend->init(mf, bopts, err) || !backend->alloc_slot(0, bopts.max_ctx, bopts.kv_dtype, err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
+    if (!backend->init(mf, bopts, err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
+    const int eff_ctx = (backend->effective_max_ctx() > 0) ? backend->effective_max_ctx() : bopts.max_ctx;
+    if (!backend->alloc_slot(0, eff_ctx, bopts.kv_dtype, err)) { fprintf(stderr, "alloc_slot: %s\n", err.c_str()); return 1; }
     const int V = mf.m.c.vocab_unpadded;
     FILE* fo = std::fopen(out_path.c_str(), "wb");
     if (!fo) { fprintf(stderr, "tail-gen: cannot write %s\n", out_path.c_str()); return 1; }
@@ -370,7 +374,9 @@ static inline int cmd_tail_calib(const std::string& model_path, const std::strin
     InkModelFile mf;
     if (!mf.open(model_path, err, false, bopts.dspark_path)) { fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
     auto backend = make_default_backend(force_cpu, &bopts);
-    if (!backend->init(mf, bopts, err) || !backend->alloc_slot(0, bopts.max_ctx, bopts.kv_dtype, err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
+    if (!backend->init(mf, bopts, err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
+    const int eff_ctx = (backend->effective_max_ctx() > 0) ? backend->effective_max_ctx() : bopts.max_ctx;
+    if (!backend->alloc_slot(0, eff_ctx, bopts.kv_dtype, err)) { fprintf(stderr, "alloc_slot: %s\n", err.c_str()); return 1; }
     std::string spec = spec_in + ",calib=1";
     if (!backend->set_tail_skip(spec, err)) { fprintf(stderr, "tail-calib: %s\n", err.c_str()); return 1; }
     std::vector<float> buf;

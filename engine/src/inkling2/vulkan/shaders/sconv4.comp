@@ -1,0 +1,73 @@
+// sconv4.comp - Causal 4-tap ShortConv per unique slot group (prefill chunks & multi-slot batching)
+// Grid: (ceil(C / 256), n_groups, 1), local_size_x = 256.
+#version 460
+#include "common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t x_in_bda;       // [B, C] float32
+    uint64_t static_w_bda;   // [C, 4] float32 (lag 3..0)
+    uint64_t dyn_taps_bda;   // 0 for SWA / attn / mlp; [B, n_heads * 4] float32 (lag 0..3) for Global K/V
+    uint64_t hist_bda;       // [max_slots, n_visits, 3, C] uint16 BF16
+    uint64_t out_bda;        // [B, C] float32
+    uint64_t grp_slot_bda;   // [n_groups] int32
+    uint64_t grp_off_bda;    // [n_groups] int32
+    uint64_t grp_cnt_bda;    // [n_groups] int32
+    uint64_t grp_toks_bda;   // [B] int32 batch token indices in ascending pos order per group
+    int C;
+    int n_heads;             // 0 if no dynamic taps, else n_kv (8)
+    int n_visits;
+    int visit;
+} pc;
+
+void main() {
+    uint c = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint g = gl_WorkGroupID.y;
+    if (c >= uint(pc.C)) return;
+
+    I32Buf grp_slot = I32Buf(pc.grp_slot_bda);
+    I32Buf grp_off = I32Buf(pc.grp_off_bda);
+    I32Buf grp_cnt = I32Buf(pc.grp_cnt_bda);
+    I32Buf grp_toks = I32Buf(pc.grp_toks_bda);
+
+    int slot = grp_slot.d[g];
+    int off = grp_off.d[g];
+    int cnt = grp_cnt.d[g];
+
+    uint64_t hbase = (uint64_t(slot) * uint64_t(pc.n_visits) + uint64_t(pc.visit)) * 3ul * uint64_t(pc.C) * 2ul;
+    U16Buf hbuf0 = U16Buf(pc.hist_bda + hbase);
+    U16Buf hbuf1 = U16Buf(pc.hist_bda + hbase + uint64_t(pc.C) * 2ul);
+    U16Buf hbuf2 = U16Buf(pc.hist_bda + hbase + uint64_t(2 * pc.C) * 2ul);
+
+    float h0 = bf16_to_f32(hbuf0.d[c]);
+    float h1 = bf16_to_f32(hbuf1.d[c]);
+    float h2 = bf16_to_f32(hbuf2.d[c]);
+
+    F32Buf sw = F32Buf(pc.static_w_bda + uint64_t(c) * 16ul);
+    float w0 = sw.d[0u], w1 = sw.d[1u], w2 = sw.d[2u], w3 = sw.d[3u];
+
+    bool has_dyn = (pc.dyn_taps_bda != 0ul) && (pc.n_heads > 0);
+    float scale = has_dyn ? (1.0 / 3.0) : inversesqrt(5.0);
+    uint head_dim = has_dyn ? (uint(pc.C) / uint(pc.n_heads)) : uint(pc.C);
+    uint hd = has_dyn ? (c / head_dim) : 0u;
+
+    for (int i = 0; i < cnt; ++i) {
+        int b = grp_toks.d[uint(off + i)];
+        uint64_t xrow = uint64_t(b) * uint64_t(pc.C) * 4ul;
+        float cur = F32Buf(pc.x_in_bda + xrow).d[c];
+        float acc = h0 * w0 + h1 * w1 + h2 * w2 + cur * w3;
+        if (has_dyn) {
+            F32Buf dyn = F32Buf(pc.dyn_taps_bda + (uint64_t(b) * uint64_t(pc.n_heads) + uint64_t(hd)) * 16ul);
+            acc += cur * dyn.d[0u] + h2 * dyn.d[1u] + h1 * dyn.d[2u] + h0 * dyn.d[3u];
+        }
+        F32Buf(pc.out_bda + xrow).d[c] = (cur + acc) * scale;
+        h0 = h1;
+        h1 = h2;
+        h2 = bf16_to_f32(f32_to_bf16(cur));
+    }
+
+    hbuf0.d[c] = f32_to_bf16(h0);
+    hbuf1.d[c] = f32_to_bf16(h1);
+    hbuf2.d[c] = f32_to_bf16(h2);
+}

@@ -1,0 +1,173 @@
+// moe_dn.comp - Native .strata MoE Down projection (SF4, MX8, paired-2-row S1_25..S8_K) + topk_w scaling
+// Grid: (hidden / 2, max_uexp, 1), local_size_x = 64.
+#version 460
+#include "common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer ExpertDevBuf {
+    uint64_t body_bda;
+    uint dn_off;
+    uint16_t gu_code;
+    uint16_t dn_code;
+};
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t experts_bda;
+    uint64_t topk_w_bda;
+    uint64_t uexp_bda;
+    uint64_t uoff_bda;
+    uint64_t ucnt_bda;
+    uint64_t pair_list_bda;
+    uint64_t meta_bda;
+    uint64_t h_act_bda;
+    uint64_t y_pairs_bda;
+    int hidden;
+    int inter;
+} pc;
+
+void main() {
+    int rp = int(gl_WorkGroupID.x);
+    int y = int(gl_WorkGroupID.y);
+    uint tid = gl_LocalInvocationID.x;
+
+    U32Buf meta = U32Buf(pc.meta_bda);
+    if (2 * rp >= pc.hidden || uint(y) >= meta.d[0u]) return;
+
+    int e = I32Buf(pc.uexp_bda).d[uint(y)];
+    int off = I32Buf(pc.uoff_bda).d[uint(y)];
+    int n = I32Buf(pc.ucnt_bda).d[uint(y)];
+    I32Buf pair_list = I32Buf(pc.pair_list_bda);
+
+    ExpertDevBuf ed = ExpertDevBuf(pc.experts_bda + uint64_t(e) * 16ul);
+    uint64_t body_bda = ed.body_bda;
+    if (body_bda == 0ul) return;
+
+    int dn_code = int(ed.dn_code);
+    uint64_t dn_bda = body_bda + uint64_t(ed.dn_off);
+    F32Buf topk_w = F32Buf(pc.topk_w_bda);
+
+    for (int t0 = 0; t0 < n; t0 += 4) {
+        int mm = min(4, n - t0);
+        uint pid[4];
+        uint64_t hbda[4];
+        for (int i = 0; i < mm; ++i) {
+            uint p = uint(pair_list.d[uint(off + t0 + i)]);
+            pid[i] = p;
+            hbda[i] = pc.h_act_bda + uint64_t(p) * uint64_t(pc.inter) * 4ul;
+        }
+        F32Buf h0 = F32Buf(hbda[0]);
+        F32Buf h1 = F32Buf(mm > 1 ? hbda[1] : hbda[0]);
+        F32Buf h2 = F32Buf(mm > 2 ? hbda[2] : hbda[0]);
+        F32Buf h3 = F32Buf(mm > 3 ? hbda[3] : hbda[0]);
+
+        float a0[4] = float[4](0.0, 0.0, 0.0, 0.0);
+        float a1[4] = float[4](0.0, 0.0, 0.0, 0.0);
+
+        if (dn_code == FMT_SF4) {
+            F32Buf hdr = F32Buf(body_bda);
+            float outer_sc = hdr.d[2u] / hdr.d[3u];
+            uint64_t row_p_b = uint64_t(pc.inter >> 1);
+            uint64_t row_s_b = uint64_t(pc.inter >> 4);
+            uint64_t w2_s_bda = dn_bda + uint64_t(pc.hidden) * row_p_b;
+            U8Buf p0 = U8Buf(dn_bda + uint64_t(2 * rp) * row_p_b);
+            U8Buf p1 = U8Buf(dn_bda + uint64_t(2 * rp + 1) * row_p_b);
+            U8Buf s0 = U8Buf(w2_s_bda + uint64_t(2 * rp) * row_s_b);
+            U8Buf s1 = U8Buf(w2_s_bda + uint64_t(2 * rp + 1) * row_s_b);
+
+            uint n_blk = uint(pc.inter) >> 4u;
+            for (uint blk = tid; blk < n_blk; blk += 64u) {
+                float sc0 = e4m3_to_f32(uint(s0.d[blk])) * outer_sc;
+                float sc1 = e4m3_to_f32(uint(s1.d[blk])) * outer_sc;
+                uint pbase = blk * 8u;
+                uint kbase = blk << 4u;
+                float b00 = 0.0, b01 = 0.0, b02 = 0.0, b03 = 0.0;
+                float b10 = 0.0, b11 = 0.0, b12 = 0.0, b13 = 0.0;
+                for (uint j = 0u; j < 8u; ++j) {
+                    uint byte0 = uint(p0.d[pbase + j]);
+                    uint byte1 = uint(p1.d[pbase + j]);
+                    float w00 = kE2M1[byte0 & 15u], w01 = kE2M1[byte0 >> 4u];
+                    float w10 = kE2M1[byte1 & 15u], w11 = kE2M1[byte1 >> 4u];
+                    uint k0 = kbase + j * 2u;
+                    float hv0 = h0.d[k0], hv1 = h0.d[k0 + 1u];
+                    b00 += w00 * hv0 + w01 * hv1; b10 += w10 * hv0 + w11 * hv1;
+                    if (mm > 1) { hv0 = h1.d[k0]; hv1 = h1.d[k0 + 1u]; b01 += w00 * hv0 + w01 * hv1; b11 += w10 * hv0 + w11 * hv1; }
+                    if (mm > 2) { hv0 = h2.d[k0]; hv1 = h2.d[k0 + 1u]; b02 += w00 * hv0 + w01 * hv1; b12 += w10 * hv0 + w11 * hv1; }
+                    if (mm > 3) { hv0 = h3.d[k0]; hv1 = h3.d[k0 + 1u]; b03 += w00 * hv0 + w01 * hv1; b13 += w10 * hv0 + w11 * hv1; }
+                }
+                a0[0] += b00 * sc0; a1[0] += b10 * sc1;
+                if (mm > 1) { a0[1] += b01 * sc0; a1[1] += b11 * sc1; }
+                if (mm > 2) { a0[2] += b02 * sc0; a1[2] += b12 * sc1; }
+                if (mm > 3) { a0[3] += b03 * sc0; a1[3] += b13 * sc1; }
+            }
+        } else if (dn_code == FMT_MX8) {
+            uint64_t row_w_b = uint64_t(pc.inter);
+            uint64_t row_s_b = uint64_t(pc.inter >> 5);
+            uint64_t w2_s_bda = dn_bda + uint64_t(pc.hidden) * row_w_b;
+            U8Buf w0 = U8Buf(dn_bda + uint64_t(2 * rp) * row_w_b);
+            U8Buf w1 = U8Buf(dn_bda + uint64_t(2 * rp + 1) * row_w_b);
+            U8Buf s0 = U8Buf(w2_s_bda + uint64_t(2 * rp) * row_s_b);
+            U8Buf s1 = U8Buf(w2_s_bda + uint64_t(2 * rp + 1) * row_s_b);
+
+            uint n_blk = uint(pc.inter) >> 5u;
+            for (uint blk = tid; blk < n_blk; blk += 64u) {
+                float sc0 = ue8m0_to_f32(uint(s0.d[blk]));
+                float sc1 = ue8m0_to_f32(uint(s1.d[blk]));
+                uint kbase = blk << 5u;
+                float b00 = 0.0, b01 = 0.0, b02 = 0.0, b03 = 0.0;
+                float b10 = 0.0, b11 = 0.0, b12 = 0.0, b13 = 0.0;
+                for (uint j = 0u; j < 32u; ++j) {
+                    uint k = kbase + j;
+                    float w0v = e4m3_to_f32(uint(w0.d[k]));
+                    float w1v = e4m3_to_f32(uint(w1.d[k]));
+                    float hv = h0.d[k]; b00 += w0v * hv; b10 += w1v * hv;
+                    if (mm > 1) { hv = h1.d[k]; b01 += w0v * hv; b11 += w1v * hv; }
+                    if (mm > 2) { hv = h2.d[k]; b02 += w0v * hv; b12 += w1v * hv; }
+                    if (mm > 3) { hv = h3.d[k]; b03 += w0v * hv; b13 += w1v * hv; }
+                }
+                a0[0] += b00 * sc0; a1[0] += b10 * sc1;
+                if (mm > 1) { a0[1] += b01 * sc0; a1[1] += b11 * sc1; }
+                if (mm > 2) { a0[2] += b02 * sc0; a1[2] += b12 * sc1; }
+                if (mm > 3) { a0[3] += b03 * sc0; a1[3] += b13 * sc1; }
+            }
+        } else {
+            uint sb_per_pair = uint(2 * pc.inter) >> 8u;
+            uint sb_b = sk_sb_bytes(dn_code);
+            uint sub_per_row = uint(pc.inter) >> 6u;
+            uint64_t pair_bda = dn_bda + uint64_t(rp) * uint64_t(sb_per_pair) * uint64_t(sb_b);
+
+            for (uint s = 0u; s < sb_per_pair; ++s) {
+                uint64_t sb_addr = pair_bda + uint64_t(s) * uint64_t(sb_b);
+                for (uint g = 0u; g < 4u; ++g) {
+                    uint sub_global = s * 4u + g;
+                    uint j = (g << 6u) + tid;
+                    float wv = sk_decode_elem(sb_addr, dn_code, j);
+                    if (sub_global < sub_per_row) {
+                        uint k = (sub_global << 6u) + tid;
+                        a0[0] += wv * h0.d[k];
+                        if (mm > 1) a0[1] += wv * h1.d[k];
+                        if (mm > 2) a0[2] += wv * h2.d[k];
+                        if (mm > 3) a0[3] += wv * h3.d[k];
+                    } else {
+                        uint k = ((sub_global - sub_per_row) << 6u) + tid;
+                        a1[0] += wv * h0.d[k];
+                        if (mm > 1) a1[1] += wv * h1.d[k];
+                        if (mm > 2) a1[2] += wv * h2.d[k];
+                        if (mm > 3) a1[3] += wv * h3.d[k];
+                    }
+                }
+            }
+        }
+
+        for (int i = 0; i < mm; ++i) {
+            float v0 = wg_sum(a0[i]);
+            float v1 = wg_sum(a1[i]);
+            if (tid == 0u) {
+                float rw = topk_w.d[pid[i]];
+                F32Buf yp = F32Buf(pc.y_pairs_bda + (uint64_t(pid[i]) * uint64_t(pc.hidden) + uint64_t(2 * rp)) * 4ul);
+                yp.d[0u] = v0 * rw;
+                yp.d[1u] = v1 * rw;
+            }
+        }
+    }
+}

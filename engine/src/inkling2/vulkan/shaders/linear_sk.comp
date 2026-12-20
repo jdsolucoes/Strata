@@ -1,0 +1,78 @@
+// linear_sk.comp - Native .strata S_K dense linear Y[M, N] = X[M, K] @ W_sk[N, K]^T (K % 256 == 0)
+// Grid: (N, ceil(M / 4), 1), local_size_x = 64.
+#version 460
+#include "common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t x_bda;
+    uint64_t w_bda;
+    uint64_t y_bda;
+    uint64_t row_idx_bda;
+    int M;
+    int N;
+    int K;
+    int fmt;
+    int row_off;
+    int y_stride;
+} pc;
+
+void main() {
+    int n_loc = int(gl_WorkGroupID.x);
+    int t0 = int(gl_WorkGroupID.y) * 4;
+    if (n_loc >= pc.N || t0 >= pc.M) return;
+    int n = pc.row_off + n_loc;
+
+    uint tid = gl_LocalInvocationID.x;
+    int mm = min(4, pc.M - t0);
+
+    uint64_t xbda[4];
+    for (int i = 0; i < mm; ++i) {
+        int src_m = t0 + i;
+        if (pc.row_idx_bda != 0ul) {
+            I32Buf ridx = I32Buf(pc.row_idx_bda);
+            src_m = ridx.d[uint(t0 + i)];
+        }
+        xbda[i] = pc.x_bda + uint64_t(src_m) * uint64_t(pc.K) * 4ul;
+    }
+
+    F32Buf x0 = F32Buf(xbda[0]);
+    F32Buf x1 = F32Buf(mm > 1 ? xbda[1] : xbda[0]);
+    F32Buf x2 = F32Buf(mm > 2 ? xbda[2] : xbda[0]);
+    F32Buf x3 = F32Buf(mm > 3 ? xbda[3] : xbda[0]);
+
+    uint n_sb = uint(pc.K) >> 8u;
+    uint sb_b = sk_sb_bytes(pc.fmt);
+    uint64_t row_bda = pc.w_bda + uint64_t(n) * uint64_t(n_sb) * uint64_t(sb_b);
+
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    for (uint s = 0u; s < n_sb; ++s) {
+        uint64_t sb_addr = row_bda + uint64_t(s) * uint64_t(sb_b);
+        uint kbase = s << 8u;
+        for (uint g = 0u; g < 4u; ++g) {
+            uint j = (g << 6u) + tid;
+            float wv = sk_decode_elem(sb_addr, pc.fmt, j);
+            uint k = kbase + j;
+            acc0 += wv * x0.d[k];
+            if (mm > 1) acc1 += wv * x1.d[k];
+            if (mm > 2) acc2 += wv * x2.d[k];
+            if (mm > 3) acc3 += wv * x3.d[k];
+        }
+    }
+
+    float s0 = wg_sum(acc0);
+    if (tid == 0u) F32Buf(pc.y_bda + uint64_t(t0) * uint64_t(pc.y_stride) * 4ul).d[uint(n)] = s0;
+    if (mm > 1) {
+        float s1 = wg_sum(acc1);
+        if (tid == 0u) F32Buf(pc.y_bda + uint64_t(t0 + 1) * uint64_t(pc.y_stride) * 4ul).d[uint(n)] = s1;
+    }
+    if (mm > 2) {
+        float s2 = wg_sum(acc2);
+        if (tid == 0u) F32Buf(pc.y_bda + uint64_t(t0 + 2) * uint64_t(pc.y_stride) * 4ul).d[uint(n)] = s2;
+    }
+    if (mm > 3) {
+        float s3 = wg_sum(acc3);
+        if (tid == 0u) F32Buf(pc.y_bda + uint64_t(t0 + 3) * uint64_t(pc.y_stride) * 4ul).d[uint(n)] = s3;
+    }
+}

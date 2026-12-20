@@ -1,0 +1,91 @@
+// attn_res_mix.comp - Attention-Residuals depth mix (S = n_blocks + 1 <= 16 states, n_queries in {1, 3, 4})
+#version 460
+#include "common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t blocks_bda;   // [max_blocks, block_stride] floats
+    uint64_t cur_bda;      // [M, D] floats
+    uint64_t queries_bda;  // [n_queries, D] floats
+    uint64_t out_bda;      // output buffer
+    int n_blocks;          // number of history blocks (0..15)
+    int block_offset;      // starting index into blocks_bda
+    int block_stride;      // floats between consecutive blocks (= max_batch * D)
+    int out_q_stride;      // floats between consecutive query outputs
+    int out_m_stride;      // floats between consecutive tokens
+    int n_queries;         // 1, 3, or 4
+    int D;
+    float rms_eps;
+} pc;
+
+shared float s_inv[16];
+shared float s_probs[4][16];
+
+uint64_t state_bda(int s, uint m) {
+    if (s < pc.n_blocks) {
+        return pc.blocks_bda + (uint64_t(pc.block_offset + s) * uint64_t(pc.block_stride) + uint64_t(m) * uint64_t(pc.D)) * 4ul;
+    }
+    return pc.cur_bda + uint64_t(m) * uint64_t(pc.D) * 4ul;
+}
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    int S = pc.n_blocks + 1;
+
+    // 1. Compute 1/RMS for each state s in [0..S-1]
+    for (int s = 0; s < S; ++s) {
+        F32Buf sp = F32Buf(state_bda(s, m));
+        float ss = 0.0;
+        for (uint d = tid; d < uint(pc.D); d += 256u) {
+            float v = sp.d[d];
+            ss += v * v;
+        }
+        float tot = wg_sum(ss);
+        if (tid == 0u) s_inv[s] = inversesqrt(tot / float(pc.D) + pc.rms_eps);
+    }
+    barrier();
+
+    // 2. Scores & softmax per query q
+    float inv_sqrt_d = inversesqrt(float(pc.D));
+    for (int q = 0; q < pc.n_queries; ++q) {
+        F32Buf qv = F32Buf(pc.queries_bda + uint64_t(q) * uint64_t(pc.D) * 4ul);
+        for (int s = 0; s < S; ++s) {
+            F32Buf sp = F32Buf(state_bda(s, m));
+            float inv = s_inv[s];
+            float dt = 0.0;
+            for (uint d = tid; d < uint(pc.D); d += 256u) {
+                dt += (sp.d[d] * inv) * qv.d[d];
+            }
+            float sum_dt = wg_sum(dt);
+            if (tid == 0u) s_probs[q][s] = sum_dt * inv_sqrt_d;
+        }
+        barrier();
+        if (tid == 0u) {
+            float mx = s_probs[q][0];
+            for (int s = 1; s < S; ++s) mx = max(mx, s_probs[q][s]);
+            float es = 0.0;
+            for (int s = 0; s < S; ++s) {
+                s_probs[q][s] = exp(s_probs[q][s] - mx);
+                es += s_probs[q][s];
+            }
+            float inv_es = 1.0 / es;
+            for (int s = 0; s < S; ++s) s_probs[q][s] *= inv_es;
+        }
+        barrier();
+    }
+
+    // 3. Weighted sum of normed states
+    for (int q = 0; q < pc.n_queries; ++q) {
+        F32Buf ob = F32Buf(pc.out_bda + (uint64_t(q) * uint64_t(pc.out_q_stride) + uint64_t(m) * uint64_t(pc.out_m_stride)) * 4ul);
+        for (uint d = tid; d < uint(pc.D); d += 256u) {
+            float acc = 0.0;
+            for (int s = 0; s < S; ++s) {
+                F32Buf sp = F32Buf(state_bda(s, m));
+                acc += (s_probs[q][s] * s_inv[s]) * sp.d[d];
+            }
+            ob.d[d] = acc;
+        }
+    }
+}

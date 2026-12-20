@@ -1,0 +1,171 @@
+// moe_gu_situ.comp - Native .strata MoE Gate+Up + fused SITU(4.0, 25.0) + optional S_K inv_sq scaling
+// Supports SF4 (NVFP4), MX8 (MXFP8), and S1_25..S8_K.
+// Grid: (inter, max_uexp, 1), local_size_x = 64.
+#version 460
+#include "common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer ExpertDevBuf {
+    uint64_t body_bda;
+    uint dn_off;
+    uint16_t gu_code;
+    uint16_t dn_code;
+};
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t experts_bda;   // [n_experts] InkVkExpertDev (16 B stride)
+    uint64_t x_in_bda;      // [B, hidden] float32
+    uint64_t uexp_bda;      // [n_uniq] int32
+    uint64_t uoff_bda;      // [n_uniq] int32
+    uint64_t ucnt_bda;      // [n_uniq] int32
+    uint64_t pair_list_bda; // [B * top_k] int32
+    uint64_t meta_bda;      // [4] uint32: meta[0] = n_uniq
+    uint64_t h_act_bda;     // [B * top_k, inter] float32 output
+    int hidden;
+    int inter;
+    int top_k;
+} pc;
+
+void main() {
+    int r = int(gl_WorkGroupID.x);
+    int y = int(gl_WorkGroupID.y);
+    uint tid = gl_LocalInvocationID.x;
+
+    U32Buf meta = U32Buf(pc.meta_bda);
+    if (r >= pc.inter || uint(y) >= meta.d[0u]) return;
+
+    int e = I32Buf(pc.uexp_bda).d[uint(y)];
+    int off = I32Buf(pc.uoff_bda).d[uint(y)];
+    int n = I32Buf(pc.ucnt_bda).d[uint(y)];
+    I32Buf pair_list = I32Buf(pc.pair_list_bda);
+
+    ExpertDevBuf ed = ExpertDevBuf(pc.experts_bda + uint64_t(e) * 16ul);
+    uint64_t body_bda = ed.body_bda;
+    if (body_bda == 0ul) return;
+
+    int gu_code = int(ed.gu_code);
+    int dn_code = int(ed.dn_code);
+
+    bool is_sk_dn = (dn_code != FMT_SF4 && dn_code != FMT_MX8 && dn_code != FMT_GGUF);
+    float inv_sq = is_sk_dn ? (1.0 / fp16_to_f32(load_u16_unaligned(body_bda + uint64_t(2 * r)))) : 1.0;
+
+    for (int t0 = 0; t0 < n; t0 += 4) {
+        int mm = min(4, n - t0);
+        uint pid[4];
+        uint64_t xbda[4];
+        for (int i = 0; i < mm; ++i) {
+            uint p = uint(pair_list.d[uint(off + t0 + i)]);
+            pid[i] = p;
+            uint tk = p / uint(pc.top_k);
+            xbda[i] = pc.x_in_bda + uint64_t(tk) * uint64_t(pc.hidden) * 4ul;
+        }
+        F32Buf x0 = F32Buf(xbda[0]);
+        F32Buf x1 = F32Buf(mm > 1 ? xbda[1] : xbda[0]);
+        F32Buf x2 = F32Buf(mm > 2 ? xbda[2] : xbda[0]);
+        F32Buf x3 = F32Buf(mm > 3 ? xbda[3] : xbda[0]);
+
+        float ag[4] = float[4](0.0, 0.0, 0.0, 0.0);
+        float au[4] = float[4](0.0, 0.0, 0.0, 0.0);
+
+        if (gu_code == FMT_SF4) {
+            F32Buf hdr = F32Buf(body_bda);
+            float outer_sc = hdr.d[0u] / hdr.d[1u];
+            uint64_t row_p_b = uint64_t(pc.hidden >> 1);
+            uint64_t row_s_b = uint64_t(pc.hidden >> 4);
+            uint64_t w13_p_bda = body_bda + 16ul;
+            uint64_t w13_s_bda = w13_p_bda + uint64_t(2 * pc.inter) * row_p_b;
+            U8Buf pg = U8Buf(w13_p_bda + uint64_t(2 * r) * row_p_b);
+            U8Buf pu = U8Buf(w13_p_bda + uint64_t(2 * r + 1) * row_p_b);
+            U8Buf sg = U8Buf(w13_s_bda + uint64_t(2 * r) * row_s_b);
+            U8Buf su = U8Buf(w13_s_bda + uint64_t(2 * r + 1) * row_s_b);
+
+            uint n_blk = uint(pc.hidden) >> 4u;
+            for (uint blk = tid; blk < n_blk; blk += 64u) {
+                float sc_g = e4m3_to_f32(uint(sg.d[blk])) * outer_sc;
+                float sc_u = e4m3_to_f32(uint(su.d[blk])) * outer_sc;
+                uint pbase = blk * 8u;
+                uint kbase = blk << 4u;
+                float bg0 = 0.0, bg1 = 0.0, bg2 = 0.0, bg3 = 0.0;
+                float bu0 = 0.0, bu1 = 0.0, bu2 = 0.0, bu3 = 0.0;
+                for (uint j = 0u; j < 8u; ++j) {
+                    uint byte_g = uint(pg.d[pbase + j]);
+                    uint byte_u = uint(pu.d[pbase + j]);
+                    float wg0 = kE2M1[byte_g & 15u], wg1 = kE2M1[byte_g >> 4u];
+                    float wu0 = kE2M1[byte_u & 15u], wu1 = kE2M1[byte_u >> 4u];
+                    uint k0 = kbase + j * 2u;
+                    float xv0 = x0.d[k0], xv1 = x0.d[k0 + 1u];
+                    bg0 += wg0 * xv0 + wg1 * xv1; bu0 += wu0 * xv0 + wu1 * xv1;
+                    if (mm > 1) { xv0 = x1.d[k0]; xv1 = x1.d[k0 + 1u]; bg1 += wg0 * xv0 + wg1 * xv1; bu1 += wu0 * xv0 + wu1 * xv1; }
+                    if (mm > 2) { xv0 = x2.d[k0]; xv1 = x2.d[k0 + 1u]; bg2 += wg0 * xv0 + wg1 * xv1; bu2 += wu0 * xv0 + wu1 * xv1; }
+                    if (mm > 3) { xv0 = x3.d[k0]; xv1 = x3.d[k0 + 1u]; bg3 += wg0 * xv0 + wg1 * xv1; bu3 += wu0 * xv0 + wu1 * xv1; }
+                }
+                ag[0] += bg0 * sc_g; au[0] += bu0 * sc_u;
+                if (mm > 1) { ag[1] += bg1 * sc_g; au[1] += bu1 * sc_u; }
+                if (mm > 2) { ag[2] += bg2 * sc_g; au[2] += bu2 * sc_u; }
+                if (mm > 3) { ag[3] += bg3 * sc_g; au[3] += bu3 * sc_u; }
+            }
+        } else if (gu_code == FMT_MX8) {
+            uint64_t row_w_b = uint64_t(pc.hidden);
+            uint64_t row_s_b = uint64_t(pc.hidden >> 5);
+            uint64_t w13_s_bda = body_bda + uint64_t(2 * pc.inter) * row_w_b;
+            U8Buf wg = U8Buf(body_bda + uint64_t(2 * r) * row_w_b);
+            U8Buf wu = U8Buf(body_bda + uint64_t(2 * r + 1) * row_w_b);
+            U8Buf sg = U8Buf(w13_s_bda + uint64_t(2 * r) * row_s_b);
+            U8Buf su = U8Buf(w13_s_bda + uint64_t(2 * r + 1) * row_s_b);
+
+            uint n_blk = uint(pc.hidden) >> 5u;
+            for (uint blk = tid; blk < n_blk; blk += 64u) {
+                float sc_g = ue8m0_to_f32(uint(sg.d[blk]));
+                float sc_u = ue8m0_to_f32(uint(su.d[blk]));
+                uint kbase = blk << 5u;
+                float bg0 = 0.0, bg1 = 0.0, bg2 = 0.0, bg3 = 0.0;
+                float bu0 = 0.0, bu1 = 0.0, bu2 = 0.0, bu3 = 0.0;
+                for (uint j = 0u; j < 32u; ++j) {
+                    uint k = kbase + j;
+                    float wgv = e4m3_to_f32(uint(wg.d[k]));
+                    float wuv = e4m3_to_f32(uint(wu.d[k]));
+                    float xv = x0.d[k]; bg0 += wgv * xv; bu0 += wuv * xv;
+                    if (mm > 1) { xv = x1.d[k]; bg1 += wgv * xv; bu1 += wuv * xv; }
+                    if (mm > 2) { xv = x2.d[k]; bg2 += wgv * xv; bu2 += wuv * xv; }
+                    if (mm > 3) { xv = x3.d[k]; bg3 += wgv * xv; bu3 += wuv * xv; }
+                }
+                ag[0] += bg0 * sc_g; au[0] += bu0 * sc_u;
+                if (mm > 1) { ag[1] += bg1 * sc_g; au[1] += bu1 * sc_u; }
+                if (mm > 2) { ag[2] += bg2 * sc_g; au[2] += bu2 * sc_u; }
+                if (mm > 3) { ag[3] += bg3 * sc_g; au[3] += bu3 * sc_u; }
+            }
+        } else {
+            uint n_sb = uint(pc.hidden) >> 8u;
+            uint sb_b = sk_sb_bytes(gu_code);
+            uint64_t gu_bda = body_bda + uint64_t(2 * pc.inter);
+            uint64_t row_b = uint64_t(n_sb) * uint64_t(sb_b);
+            uint64_t rg_bda = gu_bda + uint64_t(2 * r) * row_b;
+            uint64_t ru_bda = gu_bda + uint64_t(2 * r + 1) * row_b;
+
+            for (uint s = 0u; s < n_sb; ++s) {
+                uint64_t sbg = rg_bda + uint64_t(s) * uint64_t(sb_b);
+                uint64_t sbu = ru_bda + uint64_t(s) * uint64_t(sb_b);
+                uint kbase = s << 8u;
+                for (uint g = 0u; g < 4u; ++g) {
+                    uint j = (g << 6u) + tid;
+                    float wgv = sk_decode_elem(sbg, gu_code, j);
+                    float wuv = sk_decode_elem(sbu, gu_code, j);
+                    uint k = kbase + j;
+                    float xv = x0.d[k]; ag[0] += wgv * xv; au[0] += wuv * xv;
+                    if (mm > 1) { xv = x1.d[k]; ag[1] += wgv * xv; au[1] += wuv * xv; }
+                    if (mm > 2) { xv = x2.d[k]; ag[2] += wgv * xv; au[2] += wuv * xv; }
+                    if (mm > 3) { xv = x3.d[k]; ag[3] += wgv * xv; au[3] += wuv * xv; }
+                }
+            }
+        }
+
+        for (int i = 0; i < mm; ++i) {
+            float g = wg_sum(ag[i]);
+            float u = wg_sum(au[i]);
+            if (tid == 0u) {
+                F32Buf(pc.h_act_bda + uint64_t(pid[i]) * uint64_t(pc.inter) * 4ul).d[uint(r)] = situ_act(g, u) * inv_sq;
+            }
+        }
+    }
+}

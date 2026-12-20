@@ -1,0 +1,38 @@
+// rms_norm.comp - Row-wise RMSNorm (optional weight, works in-place or out-of-place)
+#version 460
+#include "common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t x_bda;
+    uint64_t w_bda;   // 0 for parameterless RMSNorm
+    uint64_t out_bda;
+    int D;
+    float rms_eps;
+} pc;
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint64_t row_off = uint64_t(m) * uint64_t(pc.D) * 4ul;
+    F32Buf x = F32Buf(pc.x_bda + row_off);
+    F32Buf o = F32Buf(pc.out_bda + row_off);
+
+    float ss = 0.0;
+    for (uint d = tid; d < uint(pc.D); d += 256u) {
+        float v = x.d[d];
+        ss += v * v;
+    }
+    float inv = inversesqrt(wg_sum(ss) / float(pc.D) + pc.rms_eps);
+    if (pc.w_bda != 0ul) {
+        F32Buf w = F32Buf(pc.w_bda);
+        for (uint d = tid; d < uint(pc.D); d += 256u) {
+            o.d[d] = x.d[d] * inv * w.d[d];
+        }
+    } else {
+        for (uint d = tid; d < uint(pc.D); d += 256u) {
+            o.d[d] = x.d[d] * inv;
+        }
+    }
+}

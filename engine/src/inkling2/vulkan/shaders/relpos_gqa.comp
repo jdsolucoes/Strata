@@ -1,0 +1,126 @@
+// relpos_gqa.comp - 24:8 GQA Online-Softmax Attention with learned RelPos bias + per-query sink + sigmoid gate
+// Grid: (n_head, B, 1), local_size_x = 128.
+#version 460
+#include "common.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t q_bda;
+    uint64_t r_bda;
+    uint64_t rel_proj_bda;
+    uint64_t sinks_bda;
+    uint64_t gate_bda;
+    uint64_t slot_ids_bda;
+    uint64_t pos_bda;
+    uint64_t kv_k_bda;
+    uint64_t kv_v_bda;
+    uint64_t kv_ks_bda;
+    uint64_t kv_vs_bda;
+    uint64_t out_bda;
+    int flags;               // bit0: is_swa, bit1: kv_fp8
+    int kv_stride;
+    int swa_rel_packed;      // (swa_win << 16) | rel_extent
+    int n_head_kv_packed;    // (n_head << 16) | n_kv
+} pc;
+
+const int HD = 128;
+const int D_REL = 16;
+
+shared float s_rel[1025];
+
+void main() {
+    int h = int(gl_WorkGroupID.x);
+    int b = int(gl_WorkGroupID.y);
+    uint j = gl_LocalInvocationID.x;
+
+    int n_head = (pc.n_head_kv_packed >> 16) & 0xFFFF;
+    int n_kv = pc.n_head_kv_packed & 0xFFFF;
+    int swa_win = (pc.swa_rel_packed >> 16) & 0xFFFF;
+    int rel_extent = pc.swa_rel_packed & 0xFFFF;
+    bool is_swa = (pc.flags & 1) != 0;
+    bool kv_fp8 = (pc.flags & 2) != 0;
+
+    int slot = I32Buf(pc.slot_ids_bda).d[uint(b)];
+    int pos = I32Buf(pc.pos_bda).d[uint(b)];
+
+    F32Buf r_buf = F32Buf(pc.r_bda + (uint64_t(b) * uint64_t(n_head) + uint64_t(h)) * uint64_t(D_REL) * 4ul);
+    float rvec[D_REL];
+    for (int rc = 0; rc < D_REL; ++rc) rvec[rc] = r_buf.d[uint(rc)];
+
+    int max_d = min(pos, rel_extent - 1);
+    for (int d = int(j); d <= max_d; d += 128) {
+        float s = 0.0;
+        for (int rc = 0; rc < D_REL; ++rc) {
+            F32Buf rp = F32Buf(pc.rel_proj_bda + uint64_t(rc) * uint64_t(rel_extent) * 4ul);
+            s += rvec[rc] * rp.d[uint(d)];
+        }
+        s_rel[d] = s;
+    }
+    if (j == 0u) s_rel[rel_extent] = 0.0;
+    barrier();
+
+    uint64_t qh_off = (uint64_t(b) * uint64_t(n_head) + uint64_t(h)) * uint64_t(HD) * 4ul;
+    float qj = F32Buf(pc.q_bda + qh_off).d[j];
+    float attn_scale = inversesqrt(float(HD));
+
+    float h_max = F32Buf(pc.sinks_bda + (uint64_t(b) * uint64_t(n_head) + uint64_t(h)) * 4ul).d[0u];
+    float h_sum = 1.0;
+    float o_acc = 0.0;
+
+    int kvh = h / (n_head / n_kv);
+    int kv_dim = n_kv * HD;
+    int k_start = is_swa ? max(0, pos - swa_win + 1) : 0;
+
+    if (!kv_fp8) {
+        for (int kp = k_start; kp <= pos; ++kp) {
+            int rpos = is_swa ? (kp % pc.kv_stride) : kp;
+            uint64_t koff = ((uint64_t(slot) * uint64_t(pc.kv_stride) + uint64_t(rpos)) * uint64_t(kv_dim)
+                          + uint64_t(kvh * HD)) * 2ul;
+            float kj = fp16_to_f32(U16Buf(pc.kv_k_bda + koff).d[j]);
+            float dot_qk = wg_sum(qj * kj);
+            int dist = min(pos - kp, rel_extent);
+            float sc = dot_qk * attn_scale + s_rel[dist];
+            float vj = fp16_to_f32(U16Buf(pc.kv_v_bda + koff).d[j]);
+
+            if (sc > h_max) {
+                float exp_old = exp(h_max - sc);
+                h_sum = h_sum * exp_old + 1.0;
+                o_acc = o_acc * exp_old + vj;
+                h_max = sc;
+            } else {
+                float w = exp(sc - h_max);
+                h_sum += w;
+                o_acc += w * vj;
+            }
+        }
+    } else {
+        for (int kp = k_start; kp <= pos; ++kp) {
+            int rpos = is_swa ? (kp % pc.kv_stride) : kp;
+            uint64_t tok_slot = uint64_t(slot) * uint64_t(pc.kv_stride) + uint64_t(rpos);
+            uint64_t koff = tok_slot * uint64_t(kv_dim) + uint64_t(kvh * HD);
+            float ksc = F32Buf(pc.kv_ks_bda + tok_slot * 4ul).d[0u];
+            float kj = e4m3_to_f32(uint(U8Buf(pc.kv_k_bda + koff).d[j])) * ksc;
+            float dot_qk = wg_sum(qj * kj);
+            int dist = min(pos - kp, rel_extent);
+            float sc = dot_qk * attn_scale + s_rel[dist];
+            float vsc = F32Buf(pc.kv_vs_bda + tok_slot * 4ul).d[0u];
+            float vj = e4m3_to_f32(uint(U8Buf(pc.kv_v_bda + koff).d[j])) * vsc;
+
+            if (sc > h_max) {
+                float exp_old = exp(h_max - sc);
+                h_sum = h_sum * exp_old + 1.0;
+                o_acc = o_acc * exp_old + vj;
+                h_max = sc;
+            } else {
+                float w = exp(sc - h_max);
+                h_sum += w;
+                o_acc += w * vj;
+            }
+        }
+    }
+
+    float gv = F32Buf(pc.gate_bda + qh_off).d[j];
+    float sig = 1.0 / (1.0 + exp(-gv));
+    F32Buf(pc.out_bda + qh_off).d[j] = (o_acc / h_sum) * sig;
+}

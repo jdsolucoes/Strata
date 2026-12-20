@@ -1,0 +1,27 @@
+// moe_reduce8.comp - Sum top_k weighted expert outputs per token
+// Grid: (ceil(D / 256), B, 1), local_size_x = 256.
+#version 460
+#include "common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t y_pairs_bda;  // [B * top_k, D] float32
+    uint64_t out_bda;      // [B, D] float32
+    int D;
+    int top_k;
+} pc;
+
+void main() {
+    uint d = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint b = gl_WorkGroupID.y;
+    if (d >= uint(pc.D)) return;
+
+    float acc = 0.0;
+    uint64_t pbase = uint64_t(b) * uint64_t(pc.top_k);
+    for (int k = 0; k < pc.top_k; ++k) {
+        F32Buf row = F32Buf(pc.y_pairs_bda + (pbase + uint64_t(k)) * uint64_t(pc.D) * 4ul);
+        acc += row.d[d];
+    }
+    F32Buf(pc.out_bda + uint64_t(b) * uint64_t(pc.D) * 4ul).d[d] = acc;
+}

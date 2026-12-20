@@ -1,0 +1,21 @@
+// softcap.comp - Final logit softcap: out[i] = cap * tanh(clamp(in[i] / cap, -15.0, 15.0))
+// Grid: (ceil(n / 256), 1, 1), local_size_x = 256.
+#version 460
+#include "common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t buf_bda;
+    uint n;
+    float cap;
+    float inv_cap;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    F32Buf b = F32Buf(pc.buf_bda);
+    float z = b.d[i];
+    b.d[i] = pc.cap * tanh(clamp(z * pc.inv_cap, -15.0, 15.0));
+}

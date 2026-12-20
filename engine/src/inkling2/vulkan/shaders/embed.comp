@@ -1,0 +1,73 @@
+// embed.comp - Token embedding lookup (BF16/F16/F32/Q8_ROW/S_K) + embed_norm RMSNorm + Vision image bypass
+#version 460
+#include "common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t embed_bda;
+    uint64_t norm_w_bda;
+    uint64_t tok_ids_bda;
+    uint64_t img_idx_bda;
+    uint64_t img_emb_bda;
+    uint64_t cur_out_bda;
+    int fmt;
+    int D;
+    int V_padded;
+    float rms_eps;
+} pc;
+
+float read_embed_elem(int row_id, uint d) {
+    if (pc.fmt == FMT_BF16) {
+        U16Buf row = U16Buf(pc.embed_bda + uint64_t(row_id) * uint64_t(pc.D) * 2ul);
+        return bf16_to_f32(row.d[d]);
+    } else if (pc.fmt == FMT_F16) {
+        U16Buf row = U16Buf(pc.embed_bda + uint64_t(row_id) * uint64_t(pc.D) * 2ul);
+        return fp16_to_f32(row.d[d]);
+    } else if (pc.fmt == FMT_F32) {
+        F32Buf row = F32Buf(pc.embed_bda + uint64_t(row_id) * uint64_t(pc.D) * 4ul);
+        return row.d[d];
+    } else if (pc.fmt == FMT_Q8ROW) {
+        F32Buf sc = F32Buf(pc.embed_bda);
+        I8Buf row = I8Buf(pc.embed_bda + uint64_t(pc.V_padded) * 4ul + uint64_t(row_id) * uint64_t(pc.D));
+        return float(int(row.d[d])) * sc.d[uint(row_id)];
+    } else {
+        uint sb_b = sk_sb_bytes(pc.fmt);
+        uint n_sb = uint(pc.D) >> 8u;
+        uint64_t row_bda = pc.embed_bda + uint64_t(row_id) * uint64_t(n_sb) * uint64_t(sb_b);
+        uint s = d >> 8u;
+        uint j = d & 255u;
+        return sk_decode_elem(row_bda + uint64_t(s) * uint64_t(sb_b), pc.fmt, j);
+    }
+}
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    I32Buf img_idx = I32Buf(pc.img_idx_bda);
+    F32Buf cur_out = F32Buf(pc.cur_out_bda + uint64_t(m) * uint64_t(pc.D) * 4ul);
+
+    int iidx = img_idx.d[m];
+    if (iidx >= 0 && pc.img_emb_bda != 0ul) {
+        F32Buf img_emb = F32Buf(pc.img_emb_bda + uint64_t(iidx) * uint64_t(pc.D) * 4ul);
+        for (uint d = tid; d < uint(pc.D); d += 256u) {
+            cur_out.d[d] = img_emb.d[d];
+        }
+        return;
+    }
+
+    I32Buf tok_ids = I32Buf(pc.tok_ids_bda);
+    F32Buf norm_w = F32Buf(pc.norm_w_bda);
+    int id = tok_ids.d[m];
+
+    float ss = 0.0;
+    for (uint d = tid; d < uint(pc.D); d += 256u) {
+        float v = read_embed_elem(id, d);
+        ss += v * v;
+    }
+    float inv = inversesqrt(wg_sum(ss) / float(pc.D) + pc.rms_eps);
+    for (uint d = tid; d < uint(pc.D); d += 256u) {
+        float v = read_embed_elem(id, d);
+        cur_out.d[d] = v * inv * norm_w.d[d];
+    }
+}

@@ -1,0 +1,151 @@
+// moe_plan.comp - GPU-side MoE expert binning for full-VRAM and hybrid VRAM+RAM visits
+// Full-VRAM (experts_bda == 0): writes only device-local uexp/uoff/ucnt/pair_list/meta (zero PCIe traffic).
+// Hybrid (experts_bda != 0): partitions VRAM-resident experts into device-local uexp/uoff/ucnt/pair_list/meta,
+// writes [n_vram_uniq, n_cold_pairs] + packed cold tuples {pid, expert_id, topk_w_bits} into host-coherent
+// cold_buf, and conditionally copies ONLY cold tokens' mlp_in rows to host-coherent mlp_in_host when n_cold > 0.
+// Grid: (1, 1, 1), local_size_x = 128 (1 thread per expert).
+#version 460
+#include "common.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t topk_idx_bda;    // [B * top_k] int32 (device-local)
+    uint64_t topk_w_bda;      // [B * top_k] float32 (device-local)
+    uint64_t experts_bda;     // [n_experts] InkVkExpertDev (16 B stride), or 0 = all VRAM
+    uint64_t uexp_bda;        // [n_experts] int32 output VRAM unique active expert ids
+    uint64_t uoff_bda;        // [n_experts] int32 output starting offset in pair_list
+    uint64_t ucnt_bda;        // [n_experts] int32 output count per unique VRAM expert
+    uint64_t pair_list_bda;   // [B * top_k] int32 output VRAM pair ids (b * top_k + k)
+    uint64_t cold_buf_bda;    // host-coherent: u32[4] header {n_vram_u, n_cold, 0, 0} + cold tuples u32[3*n_cold] {pid, e, w_bits}
+    uint64_t meta_bda;        // [4] uint32 (device-local): meta[0] = n_vram_uniq, meta[1] = n_cold_pairs
+    uint64_t mlp_in_bda;      // [B, hidden] float32 device buffer (only read if n_cold_pairs > 0)
+    uint64_t mlp_in_host_bda; // [B, hidden] float32 host-coherent buffer (only written if n_cold_pairs > 0)
+    int n_pairs;              // B * top_k
+    int n_experts;            // 128
+    int top_k;                // 8
+    int hidden;               // D
+} pc;
+
+shared int s_cnt[128];
+shared int s_off[128];
+shared int s_vram[128];
+shared int s_n_cold;
+shared uint s_tok_mask[32];
+
+void main() {
+    uint e = gl_LocalInvocationID.x;
+    I32Buf topk_idx = I32Buf(pc.topk_idx_bda);
+
+    bool is_v = true;
+    int c = 0;
+    if (int(e) < pc.n_experts) {
+        if (pc.experts_bda != 0ul) {
+            U32Buf ed = U32Buf(pc.experts_bda);
+            is_v = (ed.d[e * 4u] | ed.d[e * 4u + 1u]) != 0u;
+        }
+        for (int p = 0; p < pc.n_pairs; ++p) {
+            if (topk_idx.d[p] == int(e)) ++c;
+        }
+    }
+    s_cnt[e] = c;
+    s_vram[e] = is_v ? 1 : 0;
+    barrier();
+
+    if (e == 0u) {
+        int uniq = 0;
+        int v_off = 0;
+        int c_off = 0;
+        I32Buf uexp = I32Buf(pc.uexp_bda);
+        I32Buf uoff = I32Buf(pc.uoff_bda);
+        I32Buf ucnt = I32Buf(pc.ucnt_bda);
+        for (int i = 0; i < pc.n_experts; ++i) {
+            int ci = s_cnt[i];
+            if (ci > 0) {
+                if (s_vram[i] != 0) {
+                    uexp.d[uniq] = i;
+                    uoff.d[uniq] = v_off;
+                    ucnt.d[uniq] = ci;
+                    s_off[i] = v_off;
+                    v_off += ci;
+                    ++uniq;
+                } else {
+                    s_off[i] = c_off;
+                    c_off += ci;
+                }
+            } else {
+                s_off[i] = 0;
+            }
+        }
+        U32Buf meta = U32Buf(pc.meta_bda);
+        meta.d[0] = uint(uniq);
+        meta.d[1] = uint(c_off);
+        if (pc.cold_buf_bda != 0ul) {
+            U32Buf cbuf = U32Buf(pc.cold_buf_bda);
+            cbuf.d[0] = uint(uniq);
+            cbuf.d[1] = uint(c_off);
+        }
+        s_n_cold = c_off;
+    }
+    barrier();
+
+    // Fill pair_list (VRAM) or cold_buf tuples (RAM) in parallel across disjoint slices
+    if (int(e) < pc.n_experts && c > 0) {
+        int dst = s_off[e];
+        if (s_vram[e] != 0) {
+            I32Buf pair_list = I32Buf(pc.pair_list_bda);
+            for (int p = 0; p < pc.n_pairs; ++p) {
+                if (topk_idx.d[p] == int(e)) {
+                    pair_list.d[dst++] = p;
+                }
+            }
+        } else if (pc.cold_buf_bda != 0ul) {
+            U32Buf cbuf = U32Buf(pc.cold_buf_bda);
+            U32Buf tw = U32Buf(pc.topk_w_bda);
+            for (int p = 0; p < pc.n_pairs; ++p) {
+                if (topk_idx.d[p] == int(e)) {
+                    uint base = 4u + uint(dst) * 3u;
+                    cbuf.d[base + 0u] = uint(p);
+                    cbuf.d[base + 1u] = e;
+                    cbuf.d[base + 2u] = tw.d[uint(p)];
+                    ++dst;
+                }
+            }
+        }
+    }
+
+    // Conditionally copy ONLY unique cold tokens' mlp_in rows to host-coherent memory.
+    // Uniform branch: zero PCIe traffic when s_n_cold == 0!
+    if (s_n_cold > 0 && pc.cold_buf_bda != 0ul && pc.mlp_in_bda != 0ul && pc.mlp_in_host_bda != 0ul) {
+        barrier();
+        if (e < 32u) s_tok_mask[e] = 0u;
+        barrier();
+
+        U32Buf cbuf = U32Buf(pc.cold_buf_bda);
+        for (int i = int(e); i < s_n_cold; i += 128) {
+            int pid = int(cbuf.d[4u + uint(i) * 3u]);
+            int tok = pid / pc.top_k;
+            if (tok >= 0 && tok < 1024) {
+                atomicOr(s_tok_mask[uint(tok) >> 5u], 1u << (uint(tok) & 31u));
+            }
+        }
+        barrier();
+
+        int B = pc.n_pairs / pc.top_k;
+        int n_words = (min(B, 1024) + 31) >> 5;
+        F32Buf src = F32Buf(pc.mlp_in_bda);
+        F32Buf dst = F32Buf(pc.mlp_in_host_bda);
+        for (int w = 0; w < n_words; ++w) {
+            uint m = s_tok_mask[w];
+            while (m != 0u) {
+                int bit = findLSB(m);
+                m &= (m - 1u);
+                int tok = (w << 5) + bit;
+                uint base = uint(tok) * uint(pc.hidden);
+                for (uint d = e; d < uint(pc.hidden); d += 128u) {
+                    dst.d[base + d] = src.d[base + d];
+                }
+            }
+        }
+    }
+}

@@ -628,9 +628,10 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     bool vision_gpu_failed_noted = false;
 
     // Allocate all P slots (lazy paged KV uses near-zero memory until populated!)
+    const int eff_max_ctx = (backend.effective_max_ctx() > 0) ? backend.effective_max_ctx() : cfg.bopts.max_ctx;
     for (int s = 0; s < P; ++s) {
         std::string aerr;
-        if (!backend.alloc_slot(s, cfg.bopts.max_ctx, cfg.bopts.kv_dtype, aerr)) {
+        if (!backend.alloc_slot(s, eff_max_ctx, cfg.bopts.kv_dtype, aerr)) {
             proto("ERR alloc_slot %d: %s", s, aerr.c_str());
             return 1;
         }
@@ -647,7 +648,6 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         std::fprintf(stderr, "[ink-serve] --slot-cache-mib %lld: this load cannot park a conversation (layer split over several cards, or a backend without the hooks): off\n",
                      static_cast<long long>(cfg.slot_cache_bytes / 1048576));
     const int64_t slot_cache_eff = slot_cache_usable ? cfg.slot_cache_bytes : 0;
-    const int eff_max_ctx = (backend.effective_max_ctx() > 0) ? backend.effective_max_ctx() : cfg.bopts.max_ctx;
     const auto kv_str = [&]() -> const char* {
         const KvDtype kd = backend.stats().kv_dtype;
         if (kd == KvDtype::FP8_E4M3) return "fp8";

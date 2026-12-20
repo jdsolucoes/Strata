@@ -87,7 +87,7 @@ inline uint16_t f32_to_fp16(float f) noexcept {
         return static_cast<uint16_t>(sign | ((mant + (1u << (shift - 1))) >> shift));
     }
     if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | ((mant + 0x1000u) >> 13));
+    return static_cast<uint16_t>(sign | ((static_cast<uint32_t>(exp) << 10) + ((mant + 0x1000u) >> 13)));
 }
 
 // IEEE-style FP8 E4M3FN (max finite 448.0, zero NaN emission on clamp)

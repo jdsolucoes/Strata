@@ -1,0 +1,55 @@
+// loop_ctrl.comp - Rank-64 Loop Controller helpers:
+//   mode == 0: cat_rms -> cat[m, 0..D-1] = rms(cur[m]), cat[m, D..2D-1] = rms(msg[m])
+//   mode == 1: apply   -> out[m, d] = (1.0 - tanh(f[m, d])) * cur[m, d] + tanh(g[m, d]) * msg[m, d]
+#version 460
+#include "common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t cur_bda;
+    uint64_t msg_bda;
+    uint64_t g_bda;     // gain_pre [M, D] in mode 1
+    uint64_t f_bda;     // forget_pre [M, D] in mode 1
+    uint64_t out_bda;   // [M, 2*D] in mode 0; [M, D] in mode 1
+    int mode;
+    int D;
+    float rms_eps;
+} pc;
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint64_t row_b = uint64_t(m) * uint64_t(pc.D) * 4ul;
+    F32Buf cur = F32Buf(pc.cur_bda + row_b);
+    F32Buf msg = F32Buf(pc.msg_bda + row_b);
+
+    if (pc.mode == 0) {
+        float ss0 = 0.0;
+        float ss1 = 0.0;
+        for (uint d = tid; d < uint(pc.D); d += 256u) {
+            float v0 = cur.d[d];
+            float v1 = msg.d[d];
+            ss0 += v0 * v0;
+            ss1 += v1 * v1;
+        }
+        float inv0 = inversesqrt(wg_sum(ss0) / float(pc.D) + pc.rms_eps);
+        float inv1 = inversesqrt(wg_sum(ss1) / float(pc.D) + pc.rms_eps);
+        uint64_t ob = pc.out_bda + uint64_t(m) * uint64_t(2 * pc.D) * 4ul;
+        F32Buf o0 = F32Buf(ob);
+        F32Buf o1 = F32Buf(ob + uint64_t(pc.D) * 4ul);
+        for (uint d = tid; d < uint(pc.D); d += 256u) {
+            o0.d[d] = cur.d[d] * inv0;
+            o1.d[d] = msg.d[d] * inv1;
+        }
+    } else {
+        F32Buf gb = F32Buf(pc.g_bda + row_b);
+        F32Buf fb = F32Buf(pc.f_bda + row_b);
+        F32Buf o  = F32Buf(pc.out_bda + row_b);
+        for (uint d = tid; d < uint(pc.D); d += 256u) {
+            float g = tanh(clamp(gb.d[d], -15.0, 15.0));
+            float f = tanh(clamp(fb.d[d], -15.0, 15.0));
+            o.d[d] = (1.0 - f) * cur.d[d] + g * msg.d[d];
+        }
+    }
+}

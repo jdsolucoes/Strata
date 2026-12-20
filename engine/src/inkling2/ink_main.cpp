@@ -428,8 +428,13 @@ static int cmd_kld_eval(const std::string& model_path, const std::string& ref_pa
     std::string err;
     if (!mf.open(model_path, err, false, bopts.dspark_path)) { fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
     auto backend = make_default_backend(force_cpu, &bopts);
-    if (!backend->init(mf, bopts, err) || !backend->alloc_slot(0, bopts.max_ctx, bopts.kv_dtype, err)) {
+    if (!backend->init(mf, bopts, err)) {
         fprintf(stderr, "init: %s\n", err.c_str());
+        return 1;
+    }
+    const int eff_ctx = (backend->effective_max_ctx() > 0) ? backend->effective_max_ctx() : bopts.max_ctx;
+    if (!backend->alloc_slot(0, eff_ctx, bopts.kv_dtype, err)) {
+        fprintf(stderr, "alloc_slot: %s\n", err.c_str());
         return 1;
     }
     const int V = mf.m.c.vocab_unpadded;
@@ -516,8 +521,13 @@ static int cmd_dump_ref(const std::string& model_path, const std::string& out_pa
     std::string err;
     if (!mf.open(model_path, err, false, bopts.dspark_path)) { fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
     auto backend = make_default_backend(force_cpu, &bopts);
-    if (!backend->init(mf, bopts, err) || !backend->alloc_slot(0, bopts.max_ctx, bopts.kv_dtype, err)) {
+    if (!backend->init(mf, bopts, err)) {
         fprintf(stderr, "init: %s\n", err.c_str());
+        return 1;
+    }
+    const int eff_ctx = (backend->effective_max_ctx() > 0) ? backend->effective_max_ctx() : bopts.max_ctx;
+    if (!backend->alloc_slot(0, eff_ctx, bopts.kv_dtype, err)) {
+        fprintf(stderr, "alloc_slot: %s\n", err.c_str());
         return 1;
     }
     std::vector<int32_t> ids;
@@ -603,7 +613,9 @@ static int cmd_ring_check(const std::string& model_path, const BackendOpts& bopt
     std::string err;
     if (!mf.open(model_path, err, false, bopts.dspark_path)) { fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
     auto backend = make_default_backend(force_cpu, &bopts);
-    if (!backend->init(mf, bopts, err) || !backend->alloc_slot(0, bopts.max_ctx, bopts.kv_dtype, err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
+    if (!backend->init(mf, bopts, err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
+    const int eff_ctx = (backend->effective_max_ctx() > 0) ? backend->effective_max_ctx() : bopts.max_ctx;
+    if (!backend->alloc_slot(0, eff_ctx, bopts.kv_dtype, err)) { fprintf(stderr, "alloc_slot: %s\n", err.c_str()); return 1; }
     const int n = static_cast<int>(ids.size());
     const int V = mf.m.c.vocab_unpadded;
     const int win = mf.m.c.swa_win;
@@ -1460,7 +1472,8 @@ int main(int argc, char** argv) {
     }
 
     // Direct CLI generation mode
-    if (!backend->alloc_slot(0, cfg.bopts.max_ctx, cfg.bopts.kv_dtype, err)) {
+    const int eff_ctx = (backend->effective_max_ctx() > 0) ? backend->effective_max_ctx() : cfg.bopts.max_ctx;
+    if (!backend->alloc_slot(0, eff_ctx, cfg.bopts.kv_dtype, err)) {
         fprintf(stderr, "alloc_slot: %s\n", err.c_str());
         return 1;
     }
