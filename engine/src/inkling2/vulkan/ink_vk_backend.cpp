@@ -75,7 +75,7 @@ public:
     BackendStats stats() const override {
         BackendStats st;
         st.vram_experts_loaded = vram_experts_loaded_ + peer_experts_loaded_;
-        st.ram_experts_loaded = ram_experts_loaded_;
+        st.ram_experts_loaded = ram_experts_loaded_ + host_bda_experts_loaded_;
         st.total_experts = model_ ? model_->expert_directory().size() : 0;
         st.vram_used_bytes = ctx_.vram_allocated_bytes + (peer_ready_ ? peer_ctx_.vram_allocated_bytes : 0);
         st.vram_total_bytes = ctx_.vram_total_bytes + (peer_ready_ ? peer_ctx_.vram_total_bytes : 0);
@@ -288,9 +288,19 @@ public:
         slot_ckpt_.assign(max_slots_, {});
 
         if (peer_ready_) {
-            std::fprintf(stderr, "[inkling-vulkan] %s | kv=%s ctx=%d swa_ring=%d slots=%d | experts: %zu VRAM + %zu PeerVRAM + %zu RAM / %zu total\n",
+            if (host_bda_experts_loaded_ > 0) {
+                std::fprintf(stderr, "[inkling-vulkan] %s | kv=%s ctx=%d swa_ring=%d slots=%d | experts: %zu VRAM + %zu PeerVRAM + %zu HostBDA + %zu CPU / %zu total\n",
+                             device_info().c_str(), kv_dtype_name(kv_dtype_), max_ctx_, swa_ring_, max_slots_,
+                             vram_experts_loaded_, peer_experts_loaded_, host_bda_experts_loaded_, ram_experts_loaded_, model.expert_directory().size());
+            } else {
+                std::fprintf(stderr, "[inkling-vulkan] %s | kv=%s ctx=%d swa_ring=%d slots=%d | experts: %zu VRAM + %zu PeerVRAM + %zu RAM / %zu total\n",
+                             device_info().c_str(), kv_dtype_name(kv_dtype_), max_ctx_, swa_ring_, max_slots_,
+                             vram_experts_loaded_, peer_experts_loaded_, ram_experts_loaded_, model.expert_directory().size());
+            }
+        } else if (host_bda_experts_loaded_ > 0) {
+            std::fprintf(stderr, "[inkling-vulkan] %s | kv=%s ctx=%d swa_ring=%d slots=%d | experts: %zu VRAM + %zu HostBDA + %zu CPU / %zu total\n",
                          device_info().c_str(), kv_dtype_name(kv_dtype_), max_ctx_, swa_ring_, max_slots_,
-                         vram_experts_loaded_, peer_experts_loaded_, ram_experts_loaded_, model.expert_directory().size());
+                         vram_experts_loaded_, host_bda_experts_loaded_, ram_experts_loaded_, model.expert_directory().size());
         } else {
             std::fprintf(stderr, "[inkling-vulkan] %s | kv=%s ctx=%d swa_ring=%d slots=%d | experts: %zu VRAM + %zu RAM / %zu total\n",
                          device_info().c_str(), kv_dtype_name(kv_dtype_), max_ctx_, swa_ring_, max_slots_,
@@ -478,6 +488,8 @@ private:
         if (!vk_ready_) return;
         trunk_pool_.clear(ctx_);
         expert_pool_.clear(ctx_);
+        host_expert_pool_.clear(ctx_);
+        host_bda_experts_loaded_ = 0;
         for (auto& b : layer_experts_buf_) ctx_.free_buf(b);
         layer_experts_buf_.clear();
         for (auto& b : swa_k_) ctx_.free_buf(b);
@@ -816,6 +828,9 @@ private:
         peer_expert_descs_.clear();
         peer_expert_resident_.clear();
         peer_experts_loaded_ = 0;
+        host_bda_experts_loaded_ = 0;
+        host_expert_pool_.use_host = true;
+        host_expert_pool_.slab_bytes = 64ULL << 20;
 
         size_t free_b = 0, tot_b = 0;
         ctx_.query_vram_budget(free_b, tot_b);
@@ -964,6 +979,56 @@ private:
                                             peer_layer_experts_buf_[il], err)) return false;
                 if (!peer_ctx_.upload(peer_layer_experts_buf_[il], row,
                                       static_cast<size_t>(c_.n_experts) * sizeof(InkVkExpertDev), err)) return false;
+            }
+        }
+
+        // Tier 3A: Zero-copy PCIe Host BDA for remaining overflow experts on >=6 GiB GPUs (eliminates CPU syncs
+        // and preserves the single reusable cmd_decode submission path on 1-GPU hybrid!). Opt-out: STRATA_VK_HOST_BDA=0.
+        bool use_host_bda = (ctx_.vram_total_bytes >= (6ULL << 30));
+        if (const char* he = std::getenv("STRATA_VK_HOST_BDA"); he && he[0] != '\0') {
+            use_host_bda = (he[0] != '0');
+        }
+        if (use_host_bda && ram_experts_loaded_ > 0 && !overflow_indices.empty()) {
+            size_t avail_ram_b = 0;
+            if (std::FILE* mf = std::fopen("/proc/meminfo", "r")) {
+                char line[256];
+                while (std::fgets(line, sizeof(line), mf)) {
+                    unsigned long long kb = 0;
+                    if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                        avail_ram_b = static_cast<size_t>(kb) * 1024u;
+                        break;
+                    }
+                }
+                std::fclose(mf);
+            }
+            size_t host_budget = (avail_ram_b > 0) ? static_cast<size_t>(static_cast<double>(avail_ram_b) * 0.45) : (8ULL << 30);
+            if (opts.ram_experts_gb >= 0.0) {
+                host_budget = std::min(host_budget, static_cast<size_t>(opts.ram_experts_gb * 1073741824.0));
+            }
+            size_t host_used = 0;
+            for (uint16_t idx : overflow_indices) {
+                const auto& eb = expert_ram_bodies_[idx];
+                if (eb.empty()) continue;
+                const int flat = idx_to_flat[idx];
+                if (flat < 0) continue;
+                const auto& ent = dir[idx];
+                const bool gpu_codec_ok = (ent.gu_code_id != static_cast<uint8_t>(SkCode::GGUF_RAW)) &&
+                                          (ent.dn_code_id != static_cast<uint8_t>(SkCode::GGUF_RAW));
+                const size_t aligned = (eb.size() + 255u) & ~size_t(255u);
+                if (!gpu_codec_ok || (host_used + aligned > host_budget)) continue;
+                uint64_t bda = 0;
+                if (host_expert_pool_.alloc_and_upload(ctx_, eb.data(), eb.size(), bda, err)) {
+                    InkVkExpertDev ed{bda, ent.dn_offset, ent.gu_code_id, ent.dn_code_id};
+                    expert_vram_descs_[static_cast<size_t>(flat)] = ed;
+                    host_used += aligned;
+                    ++host_bda_experts_loaded_;
+                    if (ram_experts_loaded_ > 0) --ram_experts_loaded_;
+                    expert_ram_bodies_[idx].clear();
+                    expert_ram_bodies_[idx].shrink_to_fit();
+                } else {
+                    err.clear();
+                    break;
+                }
             }
         }
 
@@ -1942,6 +2007,7 @@ private:
 
     DeviceSlabPool trunk_pool_;
     DeviceSlabPool expert_pool_;
+    DeviceSlabPool host_expert_pool_;
     DeviceSlabPool peer_expert_pool_;
     std::unordered_map<std::string, VkTensorRef> trunk_;
     VkTensorRef ref_embed_{}, ref_embed_norm_{}, ref_out_query_{}, ref_out_norm_{}, ref_unembed_{};
@@ -1976,6 +2042,7 @@ private:
     std::vector<float> cold_gu_buf_;
     std::vector<float> cold_act_buf_;
     size_t vram_experts_loaded_ = 0;
+    size_t host_bda_experts_loaded_ = 0;
     size_t ram_experts_loaded_ = 0;
     uint64_t stat_selections_ = 0;
     uint64_t stat_misses_ = 0;

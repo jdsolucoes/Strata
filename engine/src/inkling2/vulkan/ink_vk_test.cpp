@@ -526,38 +526,50 @@ bool run_e2e_parity(int gpu_index, const ink2::InkModelFile& mf, std::string& er
         if (!check_logits_close("e2e_multislot_vision", ml_cpu, ml_vk, 8e-3f, err)) return false;
     }
 
-    // 2. Hybrid VRAM + CPU MoE parity (partial VRAM + partial CPU split, AND 0-VRAM forced CPU hybrid)
-    for (double vram_gb : {0.0, 0.0015}) {
-        BackendOpts cpu_opts;
-        cpu_opts.max_ctx = 64;
-        cpu_opts.parallel = 1;
-        cpu_opts.chunk = 8;
-        cpu_opts.kv_dtype = KvDtype::FP8_E4M3;
-        cpu_opts.kv_dtype_auto = false;
-        cpu_opts.enable_dspark = false;
+    // 2. Hybrid VRAM + CPU MoE parity (STRATA_VK_HOST_BDA=0) AND Zero-Copy Host BDA parity (STRATA_VK_HOST_BDA=1)
+    for (int host_bda : {0, 1}) {
+        ::setenv("STRATA_VK_HOST_BDA", host_bda ? "1" : "0", 1);
+        for (double vram_gb : {0.0, 0.0015}) {
+            BackendOpts cpu_opts;
+            cpu_opts.max_ctx = 64;
+            cpu_opts.parallel = 1;
+            cpu_opts.chunk = 8;
+            cpu_opts.kv_dtype = KvDtype::FP8_E4M3;
+            cpu_opts.kv_dtype_auto = false;
+            cpu_opts.enable_dspark = false;
 
-        BackendOpts vk_opts = cpu_opts;
-        vk_opts.gpu_index = gpu_index;
-        vk_opts.vram_experts_gb = vram_gb;
+            BackendOpts vk_opts = cpu_opts;
+            vk_opts.gpu_index = gpu_index;
+            vk_opts.vram_experts_gb = vram_gb;
 
-        auto cpu = make_cpu_backend();
-        auto vk = make_vulkan_backend(&vk_opts);
-        if (!cpu->init(mf, cpu_opts, err) || !vk->init(mf, vk_opts, err)) return false;
-        if (!cpu->alloc_slot(0, 64, KvDtype::FP8_E4M3, err) || !vk->alloc_slot(0, 64, KvDtype::FP8_E4M3, err)) return false;
+            auto cpu = make_cpu_backend();
+            auto vk = make_vulkan_backend(&vk_opts);
+            if (!cpu->init(mf, cpu_opts, err) || !vk->init(mf, vk_opts, err)) { ::unsetenv("STRATA_VK_HOST_BDA"); return false; }
+            if (!cpu->alloc_slot(0, 64, KvDtype::FP8_E4M3, err) || !vk->alloc_slot(0, 64, KvDtype::FP8_E4M3, err)) { ::unsetenv("STRATA_VK_HOST_BDA"); return false; }
 
-        StepBatch sb;
-        sb.n_tokens = 6;
-        sb.slot_ids.assign(6, 0);
-        sb.pos = {0, 1, 2, 3, 4, 5};
-        sb.token_ids = {1, 5, 13, 21, 34, 42};
-        sb.img_embed_idx.assign(6, -1);
-        sb.want_logits = {0, 0, 0, 0, 0, 1};
-        std::vector<float> lg_cpu(V), lg_vk(V);
-        if (!cpu->forward_batch(sb, lg_cpu.data(), nullptr, err)) return false;
-        if (!vk->forward_batch(sb, lg_vk.data(), nullptr, err)) return false;
-        const char* tag = (vram_gb == 0.0) ? "e2e_hybrid_0vram_fp8" : "e2e_hybrid_split_fp8";
-        if (!check_logits_close(tag, lg_cpu, lg_vk, 1.5e-2f, err)) return false;
+            StepBatch sb;
+            sb.n_tokens = 6;
+            sb.slot_ids.assign(6, 0);
+            sb.pos = {0, 1, 2, 3, 4, 5};
+            sb.token_ids = {1, 5, 13, 21, 34, 42};
+            sb.img_embed_idx.assign(6, -1);
+            sb.want_logits = {0, 0, 0, 0, 0, 1};
+            std::vector<float> lg_cpu(V), lg_vk(V);
+            if (!cpu->forward_batch(sb, lg_cpu.data(), nullptr, err)) { ::unsetenv("STRATA_VK_HOST_BDA"); return false; }
+            if (!vk->forward_batch(sb, lg_vk.data(), nullptr, err)) { ::unsetenv("STRATA_VK_HOST_BDA"); return false; }
+            const char* tag = host_bda ? (vram_gb == 0.0 ? "e2e_hostbda_0vram_fp8" : "e2e_hostbda_split_fp8")
+                                       : (vram_gb == 0.0 ? "e2e_hybrid_0vram_fp8" : "e2e_hybrid_split_fp8");
+            if (!check_logits_close(tag, lg_cpu, lg_vk, 1.5e-2f, err)) { ::unsetenv("STRATA_VK_HOST_BDA"); return false; }
+            // Also verify 1-token decode (exercises reusable cmd_decode when Host BDA makes all_layers_vram_ == true!)
+            StepBatch d1;
+            d1.n_tokens = 1; d1.slot_ids = {0}; d1.pos = {6}; d1.token_ids = {7};
+            d1.img_embed_idx = {-1}; d1.want_logits = {1};
+            if (!cpu->forward_batch(d1, lg_cpu.data(), nullptr, err)) { ::unsetenv("STRATA_VK_HOST_BDA"); return false; }
+            if (!vk->forward_batch(d1, lg_vk.data(), nullptr, err)) { ::unsetenv("STRATA_VK_HOST_BDA"); return false; }
+            if (!check_logits_close((std::string(tag) + "_dec1").c_str(), lg_cpu, lg_vk, 1.5e-2f, err)) { ::unsetenv("STRATA_VK_HOST_BDA"); return false; }
+        }
     }
+    ::unsetenv("STRATA_VK_HOST_BDA");
 
     // 3. True physical SWA ring wrap (max_ctx=192 > swa_ring=128): chunked prefill [0..143] vs 1-by-1 decode
     {
@@ -646,21 +658,25 @@ bool run_mgpu_parity(int primary_gpu, int peer_gpu, const ink2::InkModelFile& mf
         if (!cpu->forward_batch(dec, step == 0 ? cpu_d0.data() : cpu_d1.data(), nullptr, err)) return false;
     }
 
-    // Mode A: 2-way split (Primary VRAM ~half + Peer VRAM ~half + 0 CPU RAM)
+    // Mode A: 2-way split (Primary VRAM ~half + Peer VRAM ~half + 0 RAM)
     // Mode B: 3-way split (Primary VRAM ~third + Peer VRAM ~third + CPU RAM ~third)
-    // Mode C: 0 Primary VRAM + 100% Peer VRAM (exercises n_vram_u == 0 fast direct reduce path with Peer!)
+    // Mode C: 3-way split (Primary VRAM ~third + Peer VRAM ~third + Zero-Copy Host BDA ~third)
+    // Mode D: 0 Primary VRAM + 100% Peer VRAM (exercises n_vram_u == 0 fast direct reduce path with Peer!)
     struct Case {
         const char* label;
         double prim_gb;
         int peer_max;
+        int host_bda;
         bool expect_ram_zero;
     };
-    const Case cases[3] = {
-        {"mgpu_2way_prim_peer", 0.0015, -1, true},
-        {"mgpu_3way_prim_peer_cpu", 0.0012, 20, false},
-        {"mgpu_peer_only_0prim", 0.0, -1, true},
+    const Case cases[4] = {
+        {"mgpu_2way_prim_peer", 0.0015, -1, 0, true},
+        {"mgpu_3way_prim_peer_cpu", 0.0012, 20, 0, false},
+        {"mgpu_3way_prim_peer_hostbda", 0.0012, 20, 1, false},
+        {"mgpu_peer_only_0prim", 0.0, -1, 0, true},
     };
     for (const auto& cs : cases) {
+        ::setenv("STRATA_VK_HOST_BDA", cs.host_bda ? "1" : "0", 1);
         if (cs.peer_max >= 0) {
             std::string v = std::to_string(cs.peer_max);
             ::setenv("STRATA_VK_PEER_MAX_EXPERTS", v.c_str(), 1);
@@ -676,27 +692,31 @@ bool run_mgpu_parity(int primary_gpu, int peer_gpu, const ink2::InkModelFile& mf
         auto vk = make_vulkan_backend(&vk_opts);
         if (!vk->init(mf, vk_opts, err) || !vk->alloc_slot(0, 64, KvDtype::FP16, err)) {
             ::unsetenv("STRATA_VK_PEER_MAX_EXPERTS");
+            ::unsetenv("STRATA_VK_HOST_BDA");
             return false;
         }
         const auto st = vk->stats();
         if (std::strcmp(vk->backend_name(), "vulkan-mgpu") != 0) {
             ::unsetenv("STRATA_VK_PEER_MAX_EXPERTS");
+            ::unsetenv("STRATA_VK_HOST_BDA");
             err = std::string(cs.label) + ": expected backend_name vulkan-mgpu";
             return false;
         }
         if (cs.expect_ram_zero && st.ram_experts_loaded != 0) {
             ::unsetenv("STRATA_VK_PEER_MAX_EXPERTS");
+            ::unsetenv("STRATA_VK_HOST_BDA");
             err = std::string(cs.label) + ": expected 0 RAM experts, got " + std::to_string(st.ram_experts_loaded);
             return false;
         }
         if (!cs.expect_ram_zero && st.ram_experts_loaded == 0) {
             ::unsetenv("STRATA_VK_PEER_MAX_EXPERTS");
+            ::unsetenv("STRATA_VK_HOST_BDA");
             err = std::string(cs.label) + ": expected >0 RAM experts for 3-way split";
             return false;
         }
 
         std::vector<float> vk_pre(V), vk_d0(V), vk_d1(V);
-        if (!vk->forward_batch(prefill, vk_pre.data(), nullptr, err)) { ::unsetenv("STRATA_VK_PEER_MAX_EXPERTS"); return false; }
+        if (!vk->forward_batch(prefill, vk_pre.data(), nullptr, err)) { ::unsetenv("STRATA_VK_PEER_MAX_EXPERTS"); ::unsetenv("STRATA_VK_HOST_BDA"); return false; }
         for (int step = 0; step < 2; ++step) {
             StepBatch dec;
             dec.n_tokens = 1;
@@ -707,10 +727,12 @@ bool run_mgpu_parity(int primary_gpu, int peer_gpu, const ink2::InkModelFile& mf
             dec.want_logits = {1};
             if (!vk->forward_batch(dec, step == 0 ? vk_d0.data() : vk_d1.data(), nullptr, err)) {
                 ::unsetenv("STRATA_VK_PEER_MAX_EXPERTS");
+                ::unsetenv("STRATA_VK_HOST_BDA");
                 return false;
             }
         }
         ::unsetenv("STRATA_VK_PEER_MAX_EXPERTS");
+        ::unsetenv("STRATA_VK_HOST_BDA");
         if (!check_logits_close((std::string(cs.label) + "_prefill").c_str(), cpu_pre, vk_pre, 8e-3f, err)) return false;
         if (!check_logits_close((std::string(cs.label) + "_dec0").c_str(), cpu_d0, vk_d0, 8e-3f, err)) return false;
         if (!check_logits_close((std::string(cs.label) + "_dec1").c_str(), cpu_d1, vk_d1, 8e-3f, err)) return false;

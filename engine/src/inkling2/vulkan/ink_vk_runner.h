@@ -159,10 +159,11 @@ struct VkTensorRef {
     size_t bytes = 0;
 };
 
-// Simple bump-allocator into device slabs (default 256 MiB, configurable for small/peer GPUs)
+// Simple bump-allocator into device or host-coherent zero-copy slabs (default 256 MiB, configurable for small/peer GPUs)
 struct DeviceSlabPool {
     static constexpr size_t kSlabBytes = 256ULL << 20;
     size_t slab_bytes = kSlabBytes;
+    bool use_host = false;
     std::vector<VkBuf> slabs;
     size_t cur_off = 0;
 
@@ -177,7 +178,8 @@ struct DeviceSlabPool {
         if (slabs.empty() || cur_off + aligned > slabs.back().bytes) {
             const size_t sz = std::max(slab_bytes, aligned);
             VkBuf nb{};
-            if (!ctx.alloc_device(sz, nb, err)) return false;
+            const bool ok = use_host ? ctx.alloc_host(sz, nb, err) : ctx.alloc_device(sz, nb, err);
+            if (!ok) return false;
             slabs.push_back(nb);
             cur_off = 0;
         }

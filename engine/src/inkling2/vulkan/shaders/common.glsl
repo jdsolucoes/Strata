@@ -246,6 +246,13 @@ float e2m1_to_f32(uint n) {
     return uintBitsToFloat(floatBitsToUint(v) ^ ((n & 8u) << 28u));
 }
 
+vec4 e2m1_unpack4(uint w16) {
+    return vec4(e2m1_to_f32(w16 & 15u),
+                e2m1_to_f32((w16 >> 4u) & 15u),
+                e2m1_to_f32((w16 >> 8u) & 15u),
+                e2m1_to_f32((w16 >> 12u) & 15u));
+}
+
 // Exact SITU(g, u, beta=4.0, lb=25.0)
 float situ_act(float g, float u) {
     float sig = 1.0 / (1.0 + exp(-g));
@@ -523,6 +530,40 @@ float sk_dot8_s3(uint64_t sb_addr, uint lane, vec4 xv0, vec4 xv1, float xsum) {
                    float(((b16 >> 12u) & 3u) | (((hb >> 6u) & 1u) << 2u)),
                    float((b16 >> 14u)        | (((hb >> 7u) & 1u) << 2u)));
     return (acc + dot(q1, xv1) - 3.5 * xsum) * eff;
+}
+
+float sk_dot8_s4(uint64_t sb_addr, uint lane, vec4 xv0, vec4 xv1, float xsum) {
+    float eff = sk_load_sub_scale(sb_addr, lane >> 3u);
+    uint64_t pl_addr = sb_addr + 6ul;
+    uint w32;
+    if ((pl_addr & 2ul) == 0ul) {
+        w32 = U32Buf(pl_addr).d[lane];
+    } else {
+        U16Buf p16 = U16Buf(pl_addr);
+        w32 = uint(p16.d[2u * lane]) | (uint(p16.d[2u * lane + 1u]) << 16u);
+    }
+    vec4 q0 = vec4(float(w32 & 15u), float((w32 >> 4u) & 15u),
+                   float((w32 >> 8u) & 15u), float((w32 >> 12u) & 15u));
+    float acc = dot(q0, xv0);
+    vec4 q1 = vec4(float((w32 >> 16u) & 15u), float((w32 >> 20u) & 15u),
+                   float((w32 >> 24u) & 15u), float(w32 >> 28u));
+    return (acc + dot(q1, xv1) - 7.5 * xsum) * eff;
+}
+
+void sk_decode8_s4(uint64_t sb_addr, uint lane, out vec4 w0, out vec4 w1) {
+    float eff = sk_load_sub_scale(sb_addr, lane >> 3u);
+    uint64_t pl_addr = sb_addr + 6ul;
+    uint w32;
+    if ((pl_addr & 2ul) == 0ul) {
+        w32 = U32Buf(pl_addr).d[lane];
+    } else {
+        U16Buf p16 = U16Buf(pl_addr);
+        w32 = uint(p16.d[2u * lane]) | (uint(p16.d[2u * lane + 1u]) << 16u);
+    }
+    w0 = (vec4(float(w32 & 15u), float((w32 >> 4u) & 15u),
+               float((w32 >> 8u) & 15u), float((w32 >> 12u) & 15u)) - 7.5) * eff;
+    w1 = (vec4(float((w32 >> 16u) & 15u), float((w32 >> 20u) & 15u),
+               float((w32 >> 24u) & 15u), float(w32 >> 28u)) - 7.5) * eff;
 }
 
 float sk_dot8_s6(uint64_t sb_addr, uint lane, vec4 xv0, vec4 xv1, float xsum) {
