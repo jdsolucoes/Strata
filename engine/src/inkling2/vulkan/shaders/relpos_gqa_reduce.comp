@@ -1,0 +1,47 @@
+// relpos_gqa_reduce.comp - Stage 2 FlashDecoding reduction across n_splits + sigmoid output gate
+// Grid: (n_head, B, 1), local_size = (32, 1, 1) -> zero shared memory, zero barriers.
+#version 460
+#include "common.glsl"
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t part_bda;
+    uint64_t gate_bda;
+    uint64_t out_bda;
+    int n_head;
+    int n_splits;
+} pc;
+
+const int HD = 128;
+
+void main() {
+    int h = int(gl_WorkGroupID.x);
+    int b = int(gl_WorkGroupID.y);
+    uint j = gl_LocalInvocationID.x;
+
+    uint64_t base = pc.part_bda + uint64_t((b * pc.n_head + h) * pc.n_splits) * 528ul;
+    float gm = -3.402823466e+38;
+    for (int sp = 0; sp < pc.n_splits; ++sp) {
+        F32Buf hdr = F32Buf(base + uint64_t(sp) * 528ul);
+        if (hdr.d[1u] > 0.0) gm = max(gm, hdr.d[0u]);
+    }
+
+    float gs = 0.0;
+    vec4 go = vec4(0.0);
+    for (int sp = 0; sp < pc.n_splits; ++sp) {
+        uint64_t rec = base + uint64_t(sp) * 528ul;
+        F32Buf hdr = F32Buf(rec);
+        float ps = hdr.d[1u];
+        if (ps > 0.0) {
+            float fac = exp(hdr.d[0u] - gm);
+            gs += ps * fac;
+            go += F32x4Buf(rec + 16ul).d[j] * fac;
+        }
+    }
+
+    uint64_t qh_off = (uint64_t(b) * uint64_t(pc.n_head) + uint64_t(h)) * uint64_t(HD) * 4ul;
+    vec4 gv = F32x4Buf(pc.gate_bda + qh_off).d[j];
+    vec4 sig = 1.0 / (1.0 + exp(-gv));
+    F32x4Buf(pc.out_bda + qh_off).d[j] = (go / gs) * sig;
+}

@@ -831,7 +831,7 @@ int main(int argc, char** argv) {
                     ctx.upload(bx, x.data(), D * sizeof(float), err);
                     ctx.begin_cmd(err);
                     ink_vk::PcLinearSk pcs{bx.bda, bw.bda, by.bda, 0ULL, 1, M_chk, D, ut.fmt, 0, M_chk};
-                    ctx.dispatch(pipes.linear_sk, static_cast<uint32_t>(M_chk), 1, 1, &pcs, sizeof(pcs));
+                    ctx.dispatch(pipes.linear_sk_b1, static_cast<uint32_t>((M_chk + 3) / 4), 1, 1, &pcs, sizeof(pcs));
                     ctx.submit_and_wait(err);
                     ctx.download(y_vk.data(), by, M_chk * sizeof(float), err);
                     ctx.free_buf(bw); ctx.free_buf(bx); ctx.free_buf(by);

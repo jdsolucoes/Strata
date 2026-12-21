@@ -446,7 +446,7 @@ private:
         ctx_.free_buf(b_ctrl_cat_); ctx_.free_buf(b_ctrl_gate_); ctx_.free_buf(b_ctrl_g_); ctx_.free_buf(b_ctrl_f_);
         ctx_.free_buf(b_q_); ctx_.free_buf(b_k_raw_); ctx_.free_buf(b_v_raw_); ctx_.free_buf(b_r_raw_);
         ctx_.free_buf(b_sinks_); ctx_.free_buf(b_gate_a_); ctx_.free_buf(b_k_dyn_); ctx_.free_buf(b_v_dyn_);
-        ctx_.free_buf(b_k_conv_); ctx_.free_buf(b_v_conv_); ctx_.free_buf(b_attn_out_); ctx_.free_buf(b_o_proj_);
+        ctx_.free_buf(b_k_conv_); ctx_.free_buf(b_v_conv_); ctx_.free_buf(b_attn_out_); ctx_.free_buf(b_gqa_part_); ctx_.free_buf(b_o_proj_);
         ctx_.free_buf(b_a_sconv_); ctx_.free_buf(b_mlp_in_); ctx_.free_buf(b_r_logits_);
         ctx_.free_buf(b_topk_idx_); ctx_.free_buf(b_topk_w_); ctx_.free_buf(b_uexp_); ctx_.free_buf(b_uoff_);
         ctx_.free_buf(b_ucnt_); ctx_.free_buf(b_pair_list_); ctx_.free_buf(b_cold_pairs_); ctx_.free_buf(b_meta_);
@@ -709,6 +709,7 @@ private:
                ctx_.alloc_device(B * kv_dim * 4, b_k_conv_, err) &&
                ctx_.alloc_device(B * kv_dim * 4, b_v_conv_, err) &&
                ctx_.alloc_device(B * q_dim * 4, b_attn_out_, err) &&
+               ctx_.alloc_device(static_cast<size_t>(c_.n_head) * kGqaDecodeSplits * 528u, b_gqa_part_, err) &&
                ctx_.alloc_device(B * D * 4, b_o_proj_, err) &&
                ctx_.alloc_device(B * D * 4, b_a_sconv_, err) &&
                ctx_.alloc_device(B * D * 4, b_mlp_in_, err) &&
@@ -812,7 +813,7 @@ private:
         const int ys = y_stride > 0 ? y_stride : N;
         if (is_sk_fmt(w.fmt)) {
             PcLinearSk pc{x_bda, w.bda, y_bda, row_idx_bda, M, N, K, w.fmt, row_off, ys};
-            ctx_.dispatch(pipes_.linear_sk, static_cast<uint32_t>(N), static_cast<uint32_t>((M + 3) / 4), 1, &pc, sizeof(pc));
+            ctx_.dispatch(M == 1 ? pipes_.linear_sk_b1 : pipes_.linear_sk, static_cast<uint32_t>((N + 3) / 4), static_cast<uint32_t>((M + 3) / 4), 1, &pc, sizeof(pc));
         } else {
             PcLinearDense pc{x_bda, w.bda, y_bda, row_idx_bda, M, N, K, w.fmt, w.rows, row_off, ys};
             ctx_.dispatch(M == 1 ? pipes_.linear_dense_b1 : pipes_.linear_dense, static_cast<uint32_t>((N + 7) / 8), static_cast<uint32_t>((M + 3) / 4), 1, &pc, sizeof(pc));
@@ -1132,12 +1133,26 @@ private:
                 ctx_.dispatch(pipes_.qkvr_kv_store, static_cast<uint32_t>(B), 1, 1, &pcqkv, sizeof(pcqkv));
                 ctx_.barrier();
 
-                PcRelposGqa pcgqa{b_q_.bda, b_r_raw_.bda, lr.rel_proj_bda,
-                                  b_sinks_.bda, b_gate_a_.bda, b_slot_ids_.bda, b_pos_.bda,
-                                  k_bda, v_bda, ks_bda, vs_bda, b_attn_out_.bda,
-                                  (is_swa ? 1 : 0) | (kv_fp8_ ? 2 : 0), kv_stride, (c_.swa_win << 16) | c_.rel_extent, nhkv};
-                ctx_.dispatch(pipes_.relpos_gqa, static_cast<uint32_t>(c_.n_head), static_cast<uint32_t>(B), 1, &pcgqa, sizeof(pcgqa));
-                ctx_.barrier();
+                const bool use_split_gqa = (B == 1) && (c_.n_kv > 0) && (c_.n_head % c_.n_kv == 0) && ((c_.n_head / c_.n_kv) <= 4);
+                if (use_split_gqa) {
+                    const int sflags = (is_swa ? 1 : 0) | (kv_fp8_ ? 2 : 0) | (kGqaDecodeSplits << 8);
+                    PcRelposGqa pcgqa{b_q_.bda, b_r_raw_.bda, lr.rel_proj_bda,
+                                      b_sinks_.bda, 0ul, b_slot_ids_.bda, b_pos_.bda,
+                                      k_bda, v_bda, ks_bda, vs_bda, b_gqa_part_.bda,
+                                      sflags, kv_stride, (c_.swa_win << 16) | c_.rel_extent, nhkv};
+                    ctx_.dispatch(pipes_.relpos_gqa_split, static_cast<uint32_t>(c_.n_kv), 1u, static_cast<uint32_t>(kGqaDecodeSplits), &pcgqa, sizeof(pcgqa));
+                    ctx_.barrier();
+                    PcRelposGqaReduce pcred{b_gqa_part_.bda, b_gate_a_.bda, b_attn_out_.bda, c_.n_head, kGqaDecodeSplits};
+                    ctx_.dispatch(pipes_.relpos_gqa_reduce, static_cast<uint32_t>(c_.n_head), 1u, 1u, &pcred, sizeof(pcred));
+                    ctx_.barrier();
+                } else {
+                    PcRelposGqa pcgqa{b_q_.bda, b_r_raw_.bda, lr.rel_proj_bda,
+                                      b_sinks_.bda, b_gate_a_.bda, b_slot_ids_.bda, b_pos_.bda,
+                                      k_bda, v_bda, ks_bda, vs_bda, b_attn_out_.bda,
+                                      (is_swa ? 1 : 0) | (kv_fp8_ ? 2 : 0), kv_stride, (c_.swa_win << 16) | c_.rel_extent, nhkv};
+                    ctx_.dispatch(pipes_.relpos_gqa, static_cast<uint32_t>(c_.n_head), static_cast<uint32_t>(B), 1, &pcgqa, sizeof(pcgqa));
+                    ctx_.barrier();
+                }
             }
 
             // O-proj + post-attention ShortConv4
@@ -1637,7 +1652,8 @@ private:
     VkBuf b_in0_{}, b_in1_{}, b_in2_{};
     VkBuf b_ctrl_cat_{}, b_ctrl_gate_{}, b_ctrl_g_{}, b_ctrl_f_{};
     VkBuf b_q_{}, b_k_raw_{}, b_v_raw_{}, b_r_raw_{}, b_sinks_{}, b_gate_a_{}, b_k_dyn_{}, b_v_dyn_{};
-    VkBuf b_k_conv_{}, b_v_conv_{}, b_attn_out_{}, b_o_proj_{}, b_a_sconv_{};
+    static constexpr int kGqaDecodeSplits = 8;
+    VkBuf b_k_conv_{}, b_v_conv_{}, b_attn_out_{}, b_gqa_part_{}, b_o_proj_{}, b_a_sconv_{};
     VkBuf b_mlp_in_{}, b_mlp_in_host_{}, b_r_logits_{}, b_topk_idx_{}, b_topk_w_{};
     VkBuf b_uexp_{}, b_uoff_{}, b_ucnt_{}, b_pair_list_{}, b_cold_pairs_{}, b_meta_{};
     VkBuf b_h_act_{}, b_y_pairs_{}, b_cold_y_host_{}, b_moe_out_{}, b_m_sconv_{}, b_h_norm_{}, b_logits_{};

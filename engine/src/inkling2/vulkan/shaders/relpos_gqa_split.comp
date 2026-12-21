@@ -1,0 +1,296 @@
+// relpos_gqa_split.comp - Stage 1 GQA-Grouped FlashDecoding Attention (shares 1 KV read across all G query heads)
+// Grid: (n_kv, B, n_splits), local_size = (32, 4, 1) -> 4 warps/WG x n_splits WGs per KV head.
+// Writes partial (m, s, o[128]) records (528 B stride) to out_bda for relpos_gqa_reduce.comp.
+#version 460
+#include "common.glsl"
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t q_bda;
+    uint64_t r_bda;
+    uint64_t rel_proj_bda;
+    uint64_t sinks_bda;
+    uint64_t gate_bda;       // unused in Stage 1 (applied in relpos_gqa_reduce)
+    uint64_t slot_ids_bda;
+    uint64_t pos_bda;
+    uint64_t kv_k_bda;
+    uint64_t kv_v_bda;
+    uint64_t kv_ks_bda;
+    uint64_t kv_vs_bda;
+    uint64_t out_bda;        // partial records: [(b * n_head + h) * n_splits + sp] * 528 B
+    int flags;               // bit0: is_swa, bit1: kv_fp8, bits 8..15: n_splits
+    int kv_stride;
+    int swa_rel_packed;      // (swa_win << 16) | rel_extent
+    int n_head_kv_packed;    // (n_head << 16) | n_kv
+} pc;
+
+const int HD = 128;
+const int D_REL = 16;
+
+shared float s_rel[4][1025];
+shared float s_m[4];
+shared float s_s[4];
+shared vec4  s_o[4][32];
+
+void write_partial(int b, int n_head, int n_splits, int sp, int h,
+                   float hm, float hs, vec4 oa, uint j, uint wy) {
+    if (j == 0u) {
+        s_m[wy] = hm;
+        s_s[wy] = hs;
+    }
+    s_o[wy][j] = oa;
+    barrier();
+
+    if (wy == 0u) {
+        float gm = max(max(s_m[0], s_m[1]), max(s_m[2], s_m[3]));
+        float gs = 0.0;
+        vec4 go = vec4(0.0);
+        for (uint w = 0u; w < 4u; ++w) {
+            if (s_s[w] > 0.0) {
+                float fac = exp(s_m[w] - gm);
+                gs += s_s[w] * fac;
+                go += s_o[w][j] * fac;
+            }
+        }
+        uint64_t rec_bda = pc.out_bda + uint64_t((b * n_head + h) * n_splits + sp) * 528ul;
+        if (j == 0u) {
+            F32Buf hdr = F32Buf(rec_bda);
+            hdr.d[0u] = gm;
+            hdr.d[1u] = gs;
+        }
+        F32x4Buf(rec_bda + 16ul).d[j] = go;
+    }
+    barrier();
+}
+
+void main() {
+    int kvh = int(gl_WorkGroupID.x);
+    int b = int(gl_WorkGroupID.y);
+    int sp = int(gl_WorkGroupID.z);
+    uint j = gl_LocalInvocationID.x;
+    uint wy = gl_LocalInvocationID.y;
+    uint tid = wy * 32u + j;
+
+    int n_head = (pc.n_head_kv_packed >> 16) & 0xFFFF;
+    int n_kv = pc.n_head_kv_packed & 0xFFFF;
+    int g_size = n_head / n_kv;
+    int h0 = kvh * g_size;
+    int swa_win = (pc.swa_rel_packed >> 16) & 0xFFFF;
+    int rel_extent = pc.swa_rel_packed & 0xFFFF;
+    bool is_swa = (pc.flags & 1) != 0;
+    bool kv_fp8 = (pc.flags & 2) != 0;
+    int n_splits = (pc.flags >> 8) & 0xFF;
+
+    int slot = I32Buf(pc.slot_ids_bda).d[uint(b)];
+    int pos = I32Buf(pc.pos_bda).d[uint(b)];
+    int k_start = is_swa ? max(0, pos - swa_win + 1) : 0;
+    int total_len = pos - k_start + 1;
+    int chunk = (total_len + n_splits - 1) / n_splits;
+    int kp_begin = k_start + sp * chunk;
+    int kp_end = min(pos + 1, kp_begin + chunk);
+
+    if (kp_begin >= kp_end) {
+        if (wy == 0u && j == 0u) {
+            for (int g = 0; g < g_size; ++g) {
+                uint64_t rec_bda = pc.out_bda + uint64_t((b * n_head + h0 + g) * n_splits + sp) * 528ul;
+                F32Buf hdr = F32Buf(rec_bda);
+                hdr.d[0u] = -3.402823466e+38;
+                hdr.d[1u] = 0.0;
+            }
+        }
+        return;
+    }
+
+    // Only compute RelPos bias for distances [d_lo..d_hi] that actually intersect [0..rel_extent-1]!
+    int d_lo = pos - (kp_end - 1);
+    int d_hi = min(pos - kp_begin, rel_extent - 1);
+    bool has_rel = (d_lo < rel_extent);
+
+    if (has_rel) {
+        float rvec[4][D_REL];
+        for (int g = 0; g < g_size; ++g) {
+            F32Buf r_buf = F32Buf(pc.r_bda + (uint64_t(b) * uint64_t(n_head) + uint64_t(h0 + g)) * uint64_t(D_REL) * 4ul);
+            for (int rc = 0; rc < D_REL; ++rc) rvec[g][rc] = r_buf.d[uint(rc)];
+        }
+        for (int d = d_lo + int(tid); d <= d_hi; d += 128) {
+            float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+            for (int rc = 0; rc < D_REL; ++rc) {
+                float rv = F32Buf(pc.rel_proj_bda + uint64_t(rc) * uint64_t(rel_extent) * 4ul).d[uint(d)];
+                s0 += rvec[0][rc] * rv;
+                if (g_size > 1) s1 += rvec[1][rc] * rv;
+                if (g_size > 2) s2 += rvec[2][rc] * rv;
+                if (g_size > 3) s3 += rvec[3][rc] * rv;
+            }
+            s_rel[0][d] = s0;
+            if (g_size > 1) s_rel[1][d] = s1;
+            if (g_size > 2) s_rel[2][d] = s2;
+            if (g_size > 3) s_rel[3][d] = s3;
+        }
+        if (tid == 0u) {
+            for (int g = 0; g < g_size; ++g) s_rel[g][rel_extent] = 0.0;
+        }
+        barrier();
+    }
+
+    float attn_scale = inversesqrt(float(HD));
+    int kv_dim = n_kv * HD;
+    int n_iters = (kp_end - kp_begin + 3) >> 2;
+    bool init_sink = (sp == 0 && wy == 0u);
+
+    // Specialized fast path for Inkling-2-Mini 24:8 (G = 3) -> all 3 query heads stay in scalar/vec4 registers
+    if (g_size == 3) {
+        vec4 qv0 = F32x4Buf(pc.q_bda + (uint64_t(b) * uint64_t(n_head) + uint64_t(h0 + 0)) * uint64_t(HD) * 4ul).d[j];
+        vec4 qv1 = F32x4Buf(pc.q_bda + (uint64_t(b) * uint64_t(n_head) + uint64_t(h0 + 1)) * uint64_t(HD) * 4ul).d[j];
+        vec4 qv2 = F32x4Buf(pc.q_bda + (uint64_t(b) * uint64_t(n_head) + uint64_t(h0 + 2)) * uint64_t(HD) * 4ul).d[j];
+
+        F32Buf snk = F32Buf(pc.sinks_bda + (uint64_t(b) * uint64_t(n_head) + uint64_t(h0)) * 4ul);
+        float hm0 = init_sink ? snk.d[0u] : -3.402823466e+38;
+        float hm1 = init_sink ? snk.d[1u] : -3.402823466e+38;
+        float hm2 = init_sink ? snk.d[2u] : -3.402823466e+38;
+        float hs0 = init_sink ? 1.0 : 0.0;
+        float hs1 = init_sink ? 1.0 : 0.0;
+        float hs2 = init_sink ? 1.0 : 0.0;
+        vec4 oa0 = vec4(0.0), oa1 = vec4(0.0), oa2 = vec4(0.0);
+
+        if (!kv_fp8) {
+            for (int it = 0; it < n_iters; ++it) {
+                int kp = kp_begin + it * 4 + int(wy);
+                bool valid_kp = (kp < kp_end);
+                vec4 kv = vec4(0.0);
+                vec4 vv = vec4(0.0);
+                if (valid_kp) {
+                    int rpos = is_swa ? (kp % pc.kv_stride) : kp;
+                    uint64_t koff = ((uint64_t(slot) * uint64_t(pc.kv_stride) + uint64_t(rpos)) * uint64_t(kv_dim)
+                                  + uint64_t(kvh * HD)) * 2ul;
+                    U32Buf kb = U32Buf(pc.kv_k_bda + koff);
+                    kv = vec4(unpackHalf2x16(kb.d[2u * j]), unpackHalf2x16(kb.d[2u * j + 1u]));
+                    U32Buf vb = U32Buf(pc.kv_v_bda + koff);
+                    vv = vec4(unpackHalf2x16(vb.d[2u * j]), unpackHalf2x16(vb.d[2u * j + 1u]));
+                }
+                float d0 = row32_sum(valid_kp ? dot(qv0, kv) : 0.0, j, wy);
+                float d1 = row32_sum(valid_kp ? dot(qv1, kv) : 0.0, j, wy);
+                float d2 = row32_sum(valid_kp ? dot(qv2, kv) : 0.0, j, wy);
+                if (valid_kp) {
+                    int dist = has_rel ? min(pos - kp, rel_extent) : rel_extent;
+                    float sc0 = d0 * attn_scale + (has_rel ? s_rel[0][dist] : 0.0);
+                    float sc1 = d1 * attn_scale + (has_rel ? s_rel[1][dist] : 0.0);
+                    float sc2 = d2 * attn_scale + (has_rel ? s_rel[2][dist] : 0.0);
+
+                    if (sc0 > hm0) { float e = exp(hm0 - sc0); hs0 = hs0 * e + 1.0; oa0 = oa0 * e + vv; hm0 = sc0; }
+                    else           { float w = exp(sc0 - hm0); hs0 += w; oa0 += w * vv; }
+                    if (sc1 > hm1) { float e = exp(hm1 - sc1); hs1 = hs1 * e + 1.0; oa1 = oa1 * e + vv; hm1 = sc1; }
+                    else           { float w = exp(sc1 - hm1); hs1 += w; oa1 += w * vv; }
+                    if (sc2 > hm2) { float e = exp(hm2 - sc2); hs2 = hs2 * e + 1.0; oa2 = oa2 * e + vv; hm2 = sc2; }
+                    else           { float w = exp(sc2 - hm2); hs2 += w; oa2 += w * vv; }
+                }
+            }
+        } else {
+            for (int it = 0; it < n_iters; ++it) {
+                int kp = kp_begin + it * 4 + int(wy);
+                bool valid_kp = (kp < kp_end);
+                vec4 kv = vec4(0.0);
+                vec4 vv = vec4(0.0);
+                float ksc = 0.0;
+                if (valid_kp) {
+                    int rpos = is_swa ? (kp % pc.kv_stride) : kp;
+                    uint64_t tok_slot = uint64_t(slot) * uint64_t(pc.kv_stride) + uint64_t(rpos);
+                    uint64_t koff = tok_slot * uint64_t(kv_dim) + uint64_t(kvh * HD);
+                    uint k4 = U32Buf(pc.kv_k_bda + koff).d[j];
+                    kv = vec4(e4m3_to_f32(k4 & 0xFFu), e4m3_to_f32((k4 >> 8u) & 0xFFu),
+                              e4m3_to_f32((k4 >> 16u) & 0xFFu), e4m3_to_f32(k4 >> 24u));
+                    ksc = F32Buf(pc.kv_ks_bda + tok_slot * 4ul).d[0u] * attn_scale;
+                    float vsc = F32Buf(pc.kv_vs_bda + tok_slot * 4ul).d[0u];
+                    uint v4 = U32Buf(pc.kv_v_bda + koff).d[j];
+                    vv = vec4(e4m3_to_f32(v4 & 0xFFu), e4m3_to_f32((v4 >> 8u) & 0xFFu),
+                              e4m3_to_f32((v4 >> 16u) & 0xFFu), e4m3_to_f32(v4 >> 24u)) * vsc;
+                }
+                float d0 = row32_sum(valid_kp ? dot(qv0, kv) : 0.0, j, wy);
+                float d1 = row32_sum(valid_kp ? dot(qv1, kv) : 0.0, j, wy);
+                float d2 = row32_sum(valid_kp ? dot(qv2, kv) : 0.0, j, wy);
+                if (valid_kp) {
+                    int dist = has_rel ? min(pos - kp, rel_extent) : rel_extent;
+                    float sc0 = d0 * ksc + (has_rel ? s_rel[0][dist] : 0.0);
+                    float sc1 = d1 * ksc + (has_rel ? s_rel[1][dist] : 0.0);
+                    float sc2 = d2 * ksc + (has_rel ? s_rel[2][dist] : 0.0);
+
+                    if (sc0 > hm0) { float e = exp(hm0 - sc0); hs0 = hs0 * e + 1.0; oa0 = oa0 * e + vv; hm0 = sc0; }
+                    else           { float w = exp(sc0 - hm0); hs0 += w; oa0 += w * vv; }
+                    if (sc1 > hm1) { float e = exp(hm1 - sc1); hs1 = hs1 * e + 1.0; oa1 = oa1 * e + vv; hm1 = sc1; }
+                    else           { float w = exp(sc1 - hm1); hs1 += w; oa1 += w * vv; }
+                    if (sc2 > hm2) { float e = exp(hm2 - sc2); hs2 = hs2 * e + 1.0; oa2 = oa2 * e + vv; hm2 = sc2; }
+                    else           { float w = exp(sc2 - hm2); hs2 += w; oa2 += w * vv; }
+                }
+            }
+        }
+
+        write_partial(b, n_head, n_splits, sp, h0 + 0, hm0, hs0, oa0, j, wy);
+        write_partial(b, n_head, n_splits, sp, h0 + 1, hm1, hs1, oa1, j, wy);
+        write_partial(b, n_head, n_splits, sp, h0 + 2, hm2, hs2, oa2, j, wy);
+        return;
+    }
+
+    // General GQA ratio path (g_size in {1, 2, 4})
+    vec4 qv[4];
+    float hm[4];
+    float hs[4];
+    vec4 oa[4];
+    F32Buf snk = F32Buf(pc.sinks_bda + (uint64_t(b) * uint64_t(n_head) + uint64_t(h0)) * 4ul);
+    for (int g = 0; g < g_size; ++g) {
+        qv[g] = F32x4Buf(pc.q_bda + (uint64_t(b) * uint64_t(n_head) + uint64_t(h0 + g)) * uint64_t(HD) * 4ul).d[j];
+        hm[g] = init_sink ? snk.d[uint(g)] : -3.402823466e+38;
+        hs[g] = init_sink ? 1.0 : 0.0;
+        oa[g] = vec4(0.0);
+    }
+
+    for (int it = 0; it < n_iters; ++it) {
+        int kp = kp_begin + it * 4 + int(wy);
+        bool valid_kp = (kp < kp_end);
+        vec4 kv = vec4(0.0);
+        vec4 vv = vec4(0.0);
+        float ksc = attn_scale;
+        if (valid_kp) {
+            int rpos = is_swa ? (kp % pc.kv_stride) : kp;
+            if (!kv_fp8) {
+                uint64_t koff = ((uint64_t(slot) * uint64_t(pc.kv_stride) + uint64_t(rpos)) * uint64_t(kv_dim)
+                              + uint64_t(kvh * HD)) * 2ul;
+                U32Buf kb = U32Buf(pc.kv_k_bda + koff);
+                kv = vec4(unpackHalf2x16(kb.d[2u * j]), unpackHalf2x16(kb.d[2u * j + 1u]));
+                U32Buf vb = U32Buf(pc.kv_v_bda + koff);
+                vv = vec4(unpackHalf2x16(vb.d[2u * j]), unpackHalf2x16(vb.d[2u * j + 1u]));
+            } else {
+                uint64_t tok_slot = uint64_t(slot) * uint64_t(pc.kv_stride) + uint64_t(rpos);
+                uint64_t koff = tok_slot * uint64_t(kv_dim) + uint64_t(kvh * HD);
+                uint k4 = U32Buf(pc.kv_k_bda + koff).d[j];
+                kv = vec4(e4m3_to_f32(k4 & 0xFFu), e4m3_to_f32((k4 >> 8u) & 0xFFu),
+                          e4m3_to_f32((k4 >> 16u) & 0xFFu), e4m3_to_f32(k4 >> 24u));
+                ksc = F32Buf(pc.kv_ks_bda + tok_slot * 4ul).d[0u] * attn_scale;
+                float vsc = F32Buf(pc.kv_vs_bda + tok_slot * 4ul).d[0u];
+                uint v4 = U32Buf(pc.kv_v_bda + koff).d[j];
+                vv = vec4(e4m3_to_f32(v4 & 0xFFu), e4m3_to_f32((v4 >> 8u) & 0xFFu),
+                          e4m3_to_f32((v4 >> 16u) & 0xFFu), e4m3_to_f32(v4 >> 24u)) * vsc;
+            }
+        }
+        int dist = (valid_kp && has_rel) ? min(pos - kp, rel_extent) : rel_extent;
+        for (int g = 0; g < g_size; ++g) {
+            float dg = row32_sum(valid_kp ? dot(qv[g], kv) : 0.0, j, wy);
+            if (valid_kp) {
+                float sc = dg * ksc + (has_rel ? s_rel[g][dist] : 0.0);
+                if (sc > hm[g]) {
+                    float e = exp(hm[g] - sc);
+                    hs[g] = hs[g] * e + 1.0;
+                    oa[g] = oa[g] * e + vv;
+                    hm[g] = sc;
+                } else {
+                    float w = exp(sc - hm[g]);
+                    hs[g] += w;
+                    oa[g] += w * vv;
+                }
+            }
+        }
+    }
+
+    for (int g = 0; g < g_size; ++g) {
+        write_partial(b, n_head, n_splits, sp, h0 + g, hm[g], hs[g], oa[g], j, wy);
+    }
+}

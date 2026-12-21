@@ -97,6 +97,12 @@ struct PcRelposGqa {
 };
 static_assert(sizeof(PcRelposGqa) <= kMaxPushBytes);
 
+struct PcRelposGqaReduce {
+    uint64_t part_bda, gate_bda, out_bda;
+    int32_t n_head, n_splits;
+};
+static_assert(sizeof(PcRelposGqaReduce) <= kMaxPushBytes);
+
 struct PcRouterTopk8 {
     uint64_t logits_bda, bias_bda, topk_idx_bda, topk_w_bda;
     int32_t n_experts, top_k;
@@ -193,9 +199,12 @@ struct InkVkPipelines {
     VkPipeline linear_dense = VK_NULL_HANDLE;
     VkPipeline linear_dense_b1 = VK_NULL_HANDLE;
     VkPipeline linear_sk = VK_NULL_HANDLE;
+    VkPipeline linear_sk_b1 = VK_NULL_HANDLE;
     VkPipeline sconv4 = VK_NULL_HANDLE;
     VkPipeline qkvr_kv_store = VK_NULL_HANDLE;
     VkPipeline relpos_gqa = VK_NULL_HANDLE;
+    VkPipeline relpos_gqa_split = VK_NULL_HANDLE;
+    VkPipeline relpos_gqa_reduce = VK_NULL_HANDLE;
     VkPipeline router_topk8 = VK_NULL_HANDLE;
     VkPipeline moe_plan = VK_NULL_HANDLE;
     VkPipeline moe_gu_situ = VK_NULL_HANDLE;
@@ -221,10 +230,13 @@ struct InkVkPipelines {
                mk(spv::kSpv_loop_ctrl, spv::kSpv_loop_ctrl_bytes, spv::kSpv_loop_ctrl_nosg, spv::kSpv_loop_ctrl_nosg_bytes, loop_ctrl, "loop_ctrl") &&
                mk(spv::kSpv_linear_dense, spv::kSpv_linear_dense_bytes, spv::kSpv_linear_dense_nosg, spv::kSpv_linear_dense_nosg_bytes, linear_dense, "linear_dense", 0u, true) &&
                mk(spv::kSpv_linear_dense, spv::kSpv_linear_dense_bytes, spv::kSpv_linear_dense_nosg, spv::kSpv_linear_dense_nosg_bytes, linear_dense_b1, "linear_dense", 1u, true) &&
-               mk(spv::kSpv_linear_sk, spv::kSpv_linear_sk_bytes, spv::kSpv_linear_sk_nosg, spv::kSpv_linear_sk_nosg_bytes, linear_sk, "linear_sk") &&
+               mk(spv::kSpv_linear_sk, spv::kSpv_linear_sk_bytes, spv::kSpv_linear_sk_nosg, spv::kSpv_linear_sk_nosg_bytes, linear_sk, "linear_sk", 0u, true) &&
+               mk(spv::kSpv_linear_sk, spv::kSpv_linear_sk_bytes, spv::kSpv_linear_sk_nosg, spv::kSpv_linear_sk_nosg_bytes, linear_sk_b1, "linear_sk", 1u, true) &&
                mk(spv::kSpv_sconv4, spv::kSpv_sconv4_bytes, spv::kSpv_sconv4_nosg, spv::kSpv_sconv4_nosg_bytes, sconv4, "sconv4") &&
                mk(spv::kSpv_qkvr_kv_store, spv::kSpv_qkvr_kv_store_bytes, spv::kSpv_qkvr_kv_store_nosg, spv::kSpv_qkvr_kv_store_nosg_bytes, qkvr_kv_store, "qkvr_kv_store") &&
                mk(spv::kSpv_relpos_gqa, spv::kSpv_relpos_gqa_bytes, spv::kSpv_relpos_gqa_nosg, spv::kSpv_relpos_gqa_nosg_bytes, relpos_gqa, "relpos_gqa") &&
+               mk(spv::kSpv_relpos_gqa_split, spv::kSpv_relpos_gqa_split_bytes, spv::kSpv_relpos_gqa_split_nosg, spv::kSpv_relpos_gqa_split_nosg_bytes, relpos_gqa_split, "relpos_gqa_split") &&
+               mk(spv::kSpv_relpos_gqa_reduce, spv::kSpv_relpos_gqa_reduce_bytes, spv::kSpv_relpos_gqa_reduce_nosg, spv::kSpv_relpos_gqa_reduce_nosg_bytes, relpos_gqa_reduce, "relpos_gqa_reduce") &&
                mk(spv::kSpv_router_topk8, spv::kSpv_router_topk8_bytes, spv::kSpv_router_topk8_nosg, spv::kSpv_router_topk8_nosg_bytes, router_topk8, "router_topk8") &&
                mk(spv::kSpv_moe_plan, spv::kSpv_moe_plan_bytes, spv::kSpv_moe_plan_nosg, spv::kSpv_moe_plan_nosg_bytes, moe_plan, "moe_plan") &&
                mk(spv::kSpv_moe_gu_situ, spv::kSpv_moe_gu_situ_bytes, spv::kSpv_moe_gu_situ_nosg, spv::kSpv_moe_gu_situ_nosg_bytes, moe_gu_situ, "moe_gu_situ", 0u, true) &&
@@ -740,13 +752,35 @@ inline bool run_gpu_kernel_selfcheck(VkContext& ctx, InkVkPipelines& pipes, std:
             }
             std::vector<float> got_out(ref_out.size());
             if (ok) ok = ctx.download(got_out.data(), dout, got_out.size() * 4, err);
+            // Also verify 2-stage FlashDecoding split+reduce matches single-pass on the same KV state
+            VkBuf dpart{}, dout_sp{};
+            std::vector<float> got_sp(ref_out.size());
+            const int n_sp = 8;
+            if (ok) {
+                ok = ctx.alloc_device(size_t(B) * n_head * n_sp * 528u, dpart, err) &&
+                     ctx.alloc_device(ref_out.size() * 4, dout_sp, err);
+                if (ok) {
+                    ok = ctx.begin_cmd(err);
+                    int sflags = 1 | (fp8 ? 2 : 0) | (n_sp << 8);
+                    PcRelposGqa pcs{dq.bda, dr.bda, drel.bda, dsnk.bda, 0ul, dsid.bda, dpos.bda,
+                                    dkvk.bda, dkvv.bda, dkks.bda, dkvs.bda, dpart.bda, sflags, swa_win, (swa_win << 16) | rel_ext, (n_head << 16) | n_kv};
+                    ctx.dispatch(pipes.relpos_gqa_split, n_kv, B, n_sp, &pcs, sizeof(pcs));
+                    ctx.barrier();
+                    PcRelposGqaReduce pcr{dpart.bda, dgat.bda, dout_sp.bda, n_head, n_sp};
+                    ctx.dispatch(pipes.relpos_gqa_reduce, n_head, B, 1, &pcr, sizeof(pcr));
+                    ok = ok && ctx.submit_and_wait(err);
+                }
+                if (ok) ok = ctx.download(got_sp.data(), dout_sp, got_sp.size() * 4, err);
+                ctx.free_buf(dpart); ctx.free_buf(dout_sp);
+            }
             ctx.free_buf(dq); ctx.free_buf(dr); ctx.free_buf(dk); ctx.free_buf(dv);
             ctx.free_buf(dqsc); ctx.free_buf(drsc); ctx.free_buf(drel); ctx.free_buf(dsnk);
             ctx.free_buf(dgat); ctx.free_buf(dsid); ctx.free_buf(dpos); ctx.free_buf(dkvk);
             ctx.free_buf(dkvv); ctx.free_buf(dkks); ctx.free_buf(dkvs); ctx.free_buf(dout);
             if (!ok) return false;
             // FP16 packHalf2x16 allows RTZ (up to 1 ULP ~9.8e-4 on AMD GCN) vs RNE (0.5 ULP on NVIDIA)
-            return check_close(label, ref_out, got_out, fp8 ? 2e-3f : 1.5e-3f);
+            if (!check_close(label, ref_out, got_out, fp8 ? 2e-3f : 1.5e-3f)) return false;
+            return check_close((std::string(label) + "_split").c_str(), ref_out, got_sp, fp8 ? 2e-3f : 1.5e-3f);
         };
         if (!test_attn("vk_relpos_gqa_fp16", false)) return false;
         if (!test_attn("vk_relpos_gqa_fp8", true)) return false;

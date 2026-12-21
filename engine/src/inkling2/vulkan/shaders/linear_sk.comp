@@ -1,9 +1,11 @@
 // linear_sk.comp - Native .strata S_K dense linear Y[M, N] = X[M, K] @ W_sk[N, K]^T (K % 256 == 0)
-// Grid: (N, ceil(M / 4), 1), local_size_x = 64.
+// Grid: (ceil(N / 4), ceil(M / 4), 1), local_size = (32, 4, 1) -> 1 warp per row (4 rows/WG),
+// zero-barrier row32_sum reduction, packed 8-weight/lane sk_dot8_s6, and kDecode1 specialization.
 #version 460
 #include "common.glsl"
 
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(constant_id = 0) const uint kDecode1 = 0u;
 
 layout(push_constant, scalar) uniform PC {
     uint64_t x_bda;
@@ -19,14 +21,60 @@ layout(push_constant, scalar) uniform PC {
 } pc;
 
 void main() {
-    int n_loc = int(gl_WorkGroupID.x);
+    uint lane = gl_LocalInvocationID.x;
+    uint wy = gl_LocalInvocationID.y;
+    int n_loc = int(gl_WorkGroupID.x) * 4 + int(wy);
     int t0 = int(gl_WorkGroupID.y) * 4;
-    if (n_loc >= pc.N || t0 >= pc.M) return;
-    int n = pc.row_off + n_loc;
+    if (int(gl_WorkGroupID.x) * 4 >= pc.N || t0 >= pc.M) return;
 
-    uint tid = gl_LocalInvocationID.x;
+    bool active_n = (n_loc < pc.N);
+    int n = pc.row_off + (active_n ? n_loc : (pc.N - 1));
+    uint n_sb = uint(pc.K) >> 8u;
+    uint sb_b = sk_sb_bytes(pc.fmt);
+    uint64_t row_bda = pc.w_bda + uint64_t(n) * uint64_t(n_sb) * uint64_t(sb_b);
+
+    if (kDecode1 != 0u) {
+        int src_m = (pc.row_idx_bda != 0ul) ? I32Buf(pc.row_idx_bda).d[0u] : 0;
+        F32x4Buf x0 = F32x4Buf(pc.x_bda + uint64_t(src_m) * uint64_t(pc.K) * 4ul);
+        float acc = 0.0;
+        if (pc.fmt == FMT_S6) {
+            for (uint s = 0u; s < n_sb; ++s) {
+                uint k4 = (s << 6u) + (lane << 1u);
+                vec4 xv0 = x0.d[k4], xv1 = x0.d[k4 + 1u];
+                float xsum = (xv0.x + xv0.y) + (xv0.z + xv0.w) + (xv1.x + xv1.y) + (xv1.z + xv1.w);
+                acc += sk_dot8_s6(row_bda + uint64_t(s) * 198ul, lane, xv0, xv1, xsum);
+            }
+        } else if (pc.fmt == FMT_S3) {
+            for (uint s = 0u; s < n_sb; ++s) {
+                uint k4 = (s << 6u) + (lane << 1u);
+                vec4 xv0 = x0.d[k4], xv1 = x0.d[k4 + 1u];
+                float xsum = (xv0.x + xv0.y) + (xv0.z + xv0.w) + (xv1.x + xv1.y) + (xv1.z + xv1.w);
+                acc += sk_dot8_s3(row_bda + uint64_t(s) * 102ul, lane, xv0, xv1, xsum);
+            }
+        } else if (pc.fmt == FMT_S2) {
+            for (uint s = 0u; s < n_sb; ++s) {
+                uint k4 = (s << 6u) + (lane << 1u);
+                vec4 xv0 = x0.d[k4], xv1 = x0.d[k4 + 1u];
+                float xsum = (xv0.x + xv0.y) + (xv0.z + xv0.w) + (xv1.x + xv1.y) + (xv1.z + xv1.w);
+                acc += sk_dot8_s2(row_bda + uint64_t(s) * 70ul, lane, xv0, xv1, xsum);
+            }
+        } else {
+            for (uint s = 0u; s < n_sb; ++s) {
+                uint k4 = (s << 6u) + (lane << 1u);
+                vec4 w0, w1;
+                sk_decode8(row_bda + uint64_t(s) * uint64_t(sb_b), pc.fmt, lane, w0, w1);
+                acc += dot(w0, x0.d[k4]) + dot(w1, x0.d[k4 + 1u]);
+            }
+        }
+        float s0 = row32_sum(acc, lane, wy);
+        if (lane == 0u && active_n) {
+            F32Buf(pc.y_bda).d[uint(n)] = s0;
+        }
+        return;
+    }
+
+    // Batched path (kDecode1 == 0)
     int mm = min(4, pc.M - t0);
-
     uint64_t xbda[4];
     for (int i = 0; i < mm; ++i) {
         int src_m = t0 + i;
@@ -42,52 +90,33 @@ void main() {
     F32x4Buf x2 = F32x4Buf(mm > 2 ? xbda[2] : xbda[0]);
     F32x4Buf x3 = F32x4Buf(mm > 3 ? xbda[3] : xbda[0]);
 
-    uint n_sb = uint(pc.K) >> 8u;
-    uint sb_b = sk_sb_bytes(pc.fmt);
-    uint64_t row_bda = pc.w_bda + uint64_t(n) * uint64_t(n_sb) * uint64_t(sb_b);
-
-    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    float acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
     if (pc.fmt == FMT_S6) {
         for (uint s = 0u; s < n_sb; ++s) {
-            vec4 wv = sk_decode4_s6(row_bda + uint64_t(s) * 198ul, tid);
-            uint k4 = (s << 6u) + tid;
-            acc0 += dot(wv, x0.d[k4]);
-            if (mm > 1) acc1 += dot(wv, x1.d[k4]);
-            if (mm > 2) acc2 += dot(wv, x2.d[k4]);
-            if (mm > 3) acc3 += dot(wv, x3.d[k4]);
-        }
-    } else if (pc.fmt == FMT_S8) {
-        for (uint s = 0u; s < n_sb; ++s) {
-            vec4 wv = sk_decode4_s8(row_bda + uint64_t(s) * 262ul, tid);
-            uint k4 = (s << 6u) + tid;
-            acc0 += dot(wv, x0.d[k4]);
-            if (mm > 1) acc1 += dot(wv, x1.d[k4]);
-            if (mm > 2) acc2 += dot(wv, x2.d[k4]);
-            if (mm > 3) acc3 += dot(wv, x3.d[k4]);
+            vec4 w0, w1;
+            sk_decode8_s6(row_bda + uint64_t(s) * 198ul, lane, w0, w1);
+            uint k4 = (s << 6u) + (lane << 1u);
+            acc[0] += dot(w0, x0.d[k4]) + dot(w1, x0.d[k4 + 1u]);
+            if (mm > 1) acc[1] += dot(w0, x1.d[k4]) + dot(w1, x1.d[k4 + 1u]);
+            if (mm > 2) acc[2] += dot(w0, x2.d[k4]) + dot(w1, x2.d[k4 + 1u]);
+            if (mm > 3) acc[3] += dot(w0, x3.d[k4]) + dot(w1, x3.d[k4 + 1u]);
         }
     } else {
         for (uint s = 0u; s < n_sb; ++s) {
-            vec4 wv = sk_decode4(row_bda + uint64_t(s) * uint64_t(sb_b), pc.fmt, tid);
-            uint k4 = (s << 6u) + tid;
-            acc0 += dot(wv, x0.d[k4]);
-            if (mm > 1) acc1 += dot(wv, x1.d[k4]);
-            if (mm > 2) acc2 += dot(wv, x2.d[k4]);
-            if (mm > 3) acc3 += dot(wv, x3.d[k4]);
+            vec4 w0, w1;
+            sk_decode8(row_bda + uint64_t(s) * uint64_t(sb_b), pc.fmt, lane, w0, w1);
+            uint k4 = (s << 6u) + (lane << 1u);
+            acc[0] += dot(w0, x0.d[k4]) + dot(w1, x0.d[k4 + 1u]);
+            if (mm > 1) acc[1] += dot(w0, x1.d[k4]) + dot(w1, x1.d[k4 + 1u]);
+            if (mm > 2) acc[2] += dot(w0, x2.d[k4]) + dot(w1, x2.d[k4 + 1u]);
+            if (mm > 3) acc[3] += dot(w0, x3.d[k4]) + dot(w1, x3.d[k4 + 1u]);
         }
     }
 
-    float s0 = wg_sum(acc0);
-    if (tid == 0u) F32Buf(pc.y_bda + uint64_t(t0) * uint64_t(pc.y_stride) * 4ul).d[uint(n)] = s0;
-    if (mm > 1) {
-        float s1 = wg_sum(acc1);
-        if (tid == 0u) F32Buf(pc.y_bda + uint64_t(t0 + 1) * uint64_t(pc.y_stride) * 4ul).d[uint(n)] = s1;
-    }
-    if (mm > 2) {
-        float s2 = wg_sum(acc2);
-        if (tid == 0u) F32Buf(pc.y_bda + uint64_t(t0 + 2) * uint64_t(pc.y_stride) * 4ul).d[uint(n)] = s2;
-    }
-    if (mm > 3) {
-        float s3 = wg_sum(acc3);
-        if (tid == 0u) F32Buf(pc.y_bda + uint64_t(t0 + 3) * uint64_t(pc.y_stride) * 4ul).d[uint(n)] = s3;
+    for (int i = 0; i < mm; ++i) {
+        float sv = row32_sum(acc[i], lane, wy);
+        if (lane == 0u && active_n) {
+            F32Buf(pc.y_bda + uint64_t(t0 + i) * uint64_t(pc.y_stride) * 4ul).d[uint(n)] = sv;
+        }
     }
 }

@@ -83,10 +83,16 @@ def main() -> int:
         "",
     ]
 
-    wg_re = re.compile(r"layout\s*\(\s*local_size_x\s*=\s*(\d+)")
+    wg_x_re = re.compile(r"local_size_x\s*=\s*(\d+)")
+    wg_y_re = re.compile(r"local_size_y\s*=\s*(\d+)")
+    wg_z_re = re.compile(r"local_size_z\s*=\s*(\d+)")
     for src in shaders:
-        m_wg = wg_re.search(src.read_text(encoding="utf-8"))
-        wg_def = f"-DSTRATA_WG_SIZE={m_wg.group(1)}u" if m_wg else "-DSTRATA_WG_SIZE=256u"
+        txt = src.read_text(encoding="utf-8")
+        mx = wg_x_re.search(txt)
+        my = wg_y_re.search(txt)
+        mz = wg_z_re.search(txt)
+        wg_sz = (int(mx.group(1)) if mx else 256) * (int(my.group(1)) if my else 1) * (int(mz.group(1)) if mz else 1)
+        wg_def = f"-DSTRATA_WG_SIZE={wg_sz}u"
 
         # 1) Subgroup-arithmetic SPIR-V variant (for GPUs with VK_SUBGROUP_FEATURE_ARITHMETIC_BIT)
         spv_path = spv_dir / f"{src.stem}.spv"

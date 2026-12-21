@@ -1,9 +1,10 @@
 // qkvr_kv_store.comp - Per-token Q/R L2-clip + global tau + K L2-clip + V RMSNorm + KV store (FP16 / FP8_E4M3)
-// Grid: (B, 1, 1), local_size_x = 128.
+// Grid: (B, 1, 1), local_size = (32, 8, 1) -> 8 warps process 8 Q/R/K/V heads in parallel with vec4 loads
+// and zero-barrier row32_sum (replacing 132 sequential barriers with 1-2 barriers total).
 #version 460
 #include "common.glsl"
 
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 
 layout(push_constant, scalar) uniform PC {
     uint64_t q_bda;
@@ -31,12 +32,14 @@ layout(push_constant, scalar) uniform PC {
 const int HD = 128;
 const int D_REL = 16;
 
-shared float s_k_tmp[1024];
-shared float s_v_tmp[1024];
+shared vec4 s_k_tmp[256];
+shared vec4 s_v_tmp[256];
 
 void main() {
     uint b = gl_WorkGroupID.x;
-    uint tid = gl_LocalInvocationID.x;
+    uint lane = gl_LocalInvocationID.x;
+    uint wy = gl_LocalInvocationID.y;
+    uint tid = wy * 32u + lane;
 
     int n_head = (pc.n_head_kv_packed >> 16) & 0xFFFF;
     int n_kv = pc.n_head_kv_packed & 0xFFFF;
@@ -54,67 +57,89 @@ void main() {
         tau = 1.0 + pc.tau_alpha * log(max(1.0, ratio));
     }
 
-    F32Buf qsc = F32Buf(pc.q_scale_bda);
     F32Buf rsc = F32Buf(pc.r_scale_bda);
-
     int q_dim = n_head * HD;
     int r_dim = n_head * D_REL;
     uint64_t qb_tok = pc.q_bda + uint64_t(b) * uint64_t(q_dim) * 4ul;
     uint64_t rb_tok = pc.r_bda + uint64_t(b) * uint64_t(r_dim) * 4ul;
 
-    for (int h = 0; h < n_head; ++h) {
-        F32Buf qh = F32Buf(qb_tok + uint64_t(h * HD) * 4ul);
-        float qv = qh.d[tid] * qsc.d[uint(q_per_head ? (h * HD + int(tid)) : int(tid))];
-        float qss = wg_sum(qv * qv);
-        float qfac = min(1.0, pc.qk_clip / (sqrt(qss) + 1e-6)) * tau;
-        qh.d[tid] = qv * qfac;
+    // 1. Q & R heads: 8 warps in parallel (3 iterations for 24 heads, zero barriers in subgroup mode)
+    int h_iters = (n_head + 7) >> 3;
+    for (int hi = 0; hi < h_iters; ++hi) {
+        int h = hi * 8 + int(wy);
+        bool valid_h = (h < n_head);
+        vec4 qv = vec4(0.0);
+        if (valid_h) {
+            F32x4Buf qh = F32x4Buf(qb_tok + uint64_t(h * HD) * 4ul);
+            F32x4Buf qsb = F32x4Buf(pc.q_scale_bda + uint64_t(q_per_head ? (h * HD) : 0) * 4ul);
+            qv = qh.d[lane] * qsb.d[lane];
+        }
+        float qss = row32_sum(dot(qv, qv), lane, wy);
+        if (valid_h) {
+            float qfac = min(1.0, pc.qk_clip / (sqrt(qss) + 1e-6)) * tau;
+            F32x4Buf(qb_tok + uint64_t(h * HD) * 4ul).d[lane] = qv * qfac;
+        }
 
         float rv = 0.0;
-        F32Buf rh = F32Buf(rb_tok + uint64_t(h * D_REL) * 4ul);
-        if (tid < uint(D_REL)) {
-            rv = rh.d[tid] * rsc.d[uint(r_per_head ? (h * D_REL + int(tid)) : int(tid))];
+        if (valid_h && lane < uint(D_REL)) {
+            F32Buf rh = F32Buf(rb_tok + uint64_t(h * D_REL) * 4ul);
+            rv = rh.d[lane] * rsc.d[uint(r_per_head ? (h * D_REL + int(lane)) : int(lane))];
         }
-        float rss = wg_sum(rv * rv);
-        if (tid < uint(D_REL)) {
+        float rss = row32_sum(rv * rv, lane, wy);
+        if (valid_h && lane < uint(D_REL)) {
             float rfac = min(1.0, pc.rel_clip / (sqrt(rss) + 1e-6)) * tau;
-            rh.d[tid] = rv * rfac;
+            F32Buf(rb_tok + uint64_t(h * D_REL) * 4ul).d[lane] = rv * rfac;
         }
     }
 
+    // 2. K & V heads: 8 warps in parallel (1 iteration for 8 KV heads)
     int kv_dim = n_kv * HD;
     uint64_t kb_tok = pc.k_bda + uint64_t(b) * uint64_t(kv_dim) * 4ul;
     uint64_t vb_tok = pc.v_bda + uint64_t(b) * uint64_t(kv_dim) * 4ul;
-    for (int kh = 0; kh < n_kv; ++kh) {
-        F32Buf kh_buf = F32Buf(kb_tok + uint64_t(kh * HD) * 4ul);
-        float kv = kh_buf.d[tid];
-        float kss = wg_sum(kv * kv);
-        float kfac = min(1.0, pc.qk_clip / (sqrt(kss) + 1e-6));
-        s_k_tmp[kh * HD + int(tid)] = kv * kfac;
-
-        F32Buf vh_buf = F32Buf(vb_tok + uint64_t(kh * HD) * 4ul);
-        float vv = vh_buf.d[tid];
-        float vss = wg_sum(vv * vv);
-        float vinv = inversesqrt(vss / float(HD) + pc.rms_eps);
-        s_v_tmp[kh * HD + int(tid)] = vv * vinv;
+    int kv_iters = (n_kv + 7) >> 3;
+    for (int ki = 0; ki < kv_iters; ++ki) {
+        int kh = ki * 8 + int(wy);
+        bool valid_kh = (kh < n_kv);
+        vec4 kv = vec4(0.0);
+        vec4 vv = vec4(0.0);
+        if (valid_kh) {
+            kv = F32x4Buf(kb_tok + uint64_t(kh * HD) * 4ul).d[lane];
+            vv = F32x4Buf(vb_tok + uint64_t(kh * HD) * 4ul).d[lane];
+        }
+        float kss = row32_sum(dot(kv, kv), lane, wy);
+        float vss = row32_sum(dot(vv, vv), lane, wy);
+        if (valid_kh) {
+            float kfac = min(1.0, pc.qk_clip / (sqrt(kss) + 1e-6));
+            float vinv = inversesqrt(vss / float(HD) + pc.rms_eps);
+            s_k_tmp[kh * 32 + int(lane)] = kv * kfac;
+            s_v_tmp[kh * 32 + int(lane)] = vv * vinv;
+        }
     }
     barrier();
 
     int dst_pos = is_swa ? (pos % pc.kv_stride) : pos;
     uint64_t tok_slot = uint64_t(slot) * uint64_t(pc.kv_stride) + uint64_t(dst_pos);
+    int kv_dim4 = kv_dim >> 2;
 
     if (!kv_fp8) {
-        U16Buf kv_k = U16Buf(pc.kv_k_bda + tok_slot * uint64_t(kv_dim) * 2ul);
-        U16Buf kv_v = U16Buf(pc.kv_v_bda + tok_slot * uint64_t(kv_dim) * 2ul);
-        for (int i = int(tid); i < kv_dim; i += 128) {
-            kv_k.d[uint(i)] = f32_to_fp16(s_k_tmp[i]);
-            kv_v.d[uint(i)] = f32_to_fp16(s_v_tmp[i]);
+        U32Buf kv_k = U32Buf(pc.kv_k_bda + tok_slot * uint64_t(kv_dim) * 2ul);
+        U32Buf kv_v = U32Buf(pc.kv_v_bda + tok_slot * uint64_t(kv_dim) * 2ul);
+        for (int i4 = int(tid); i4 < kv_dim4; i4 += 256) {
+            vec4 kv = s_k_tmp[i4];
+            vec4 vv = s_v_tmp[i4];
+            kv_k.d[uint(i4 * 2)]     = uint(f32_to_fp16(kv.x)) | (uint(f32_to_fp16(kv.y)) << 16u);
+            kv_k.d[uint(i4 * 2 + 1)] = uint(f32_to_fp16(kv.z)) | (uint(f32_to_fp16(kv.w)) << 16u);
+            kv_v.d[uint(i4 * 2)]     = uint(f32_to_fp16(vv.x)) | (uint(f32_to_fp16(vv.y)) << 16u);
+            kv_v.d[uint(i4 * 2 + 1)] = uint(f32_to_fp16(vv.z)) | (uint(f32_to_fp16(vv.w)) << 16u);
         }
     } else {
         float kamax = 0.0;
         float vamax = 0.0;
-        for (int i = int(tid); i < kv_dim; i += 128) {
-            kamax = max(kamax, abs(s_k_tmp[i]));
-            vamax = max(vamax, abs(s_v_tmp[i]));
+        for (int i4 = int(tid); i4 < kv_dim4; i4 += 256) {
+            vec4 ak = abs(s_k_tmp[i4]);
+            vec4 av = abs(s_v_tmp[i4]);
+            kamax = max(kamax, max(max(ak.x, ak.y), max(ak.z, ak.w)));
+            vamax = max(vamax, max(max(av.x, av.y), max(av.z, av.w)));
         }
         kamax = wg_max(kamax);
         vamax = wg_max(vamax);
@@ -126,11 +151,19 @@ void main() {
             F32Buf(pc.kv_ks_bda + tok_slot * 4ul).d[0u] = ksc;
             F32Buf(pc.kv_vs_bda + tok_slot * 4ul).d[0u] = vsc;
         }
-        U8Buf kv_k = U8Buf(pc.kv_k_bda + tok_slot * uint64_t(kv_dim));
-        U8Buf kv_v = U8Buf(pc.kv_v_bda + tok_slot * uint64_t(kv_dim));
-        for (int i = int(tid); i < kv_dim; i += 128) {
-            kv_k.d[uint(i)] = f32_to_fp8_e4m3(s_k_tmp[i] * kinv);
-            kv_v.d[uint(i)] = f32_to_fp8_e4m3(s_v_tmp[i] * vinv);
+        U32Buf kv_k = U32Buf(pc.kv_k_bda + tok_slot * uint64_t(kv_dim));
+        U32Buf kv_v = U32Buf(pc.kv_v_bda + tok_slot * uint64_t(kv_dim));
+        for (int i4 = int(tid); i4 < kv_dim4; i4 += 256) {
+            vec4 kv = s_k_tmp[i4] * kinv;
+            vec4 vv = s_v_tmp[i4] * vinv;
+            kv_k.d[uint(i4)] = uint(f32_to_fp8_e4m3(kv.x))
+                             | (uint(f32_to_fp8_e4m3(kv.y)) << 8u)
+                             | (uint(f32_to_fp8_e4m3(kv.z)) << 16u)
+                             | (uint(f32_to_fp8_e4m3(kv.w)) << 24u);
+            kv_v.d[uint(i4)] = uint(f32_to_fp8_e4m3(vv.x))
+                             | (uint(f32_to_fp8_e4m3(vv.y)) << 8u)
+                             | (uint(f32_to_fp8_e4m3(vv.z)) << 16u)
+                             | (uint(f32_to_fp8_e4m3(vv.w)) << 24u);
         }
     }
 }

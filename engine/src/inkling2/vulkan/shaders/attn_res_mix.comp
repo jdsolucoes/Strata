@@ -1,8 +1,10 @@
 // attn_res_mix.comp - Attention-Residuals depth mix (S = n_blocks + 1 <= 16 states, n_queries in {1, 3, 4})
+// Grid: (M, 1, 1), local_size = (32, 8, 1) -> 8 warps compute RMS + all query scores in 1 fused pass over states
+// with zero-barrier row32_sum, then 1 fused vec4 weighted-sum pass (reducing up to 168 barriers -> 2 barriers).
 #version 460
 #include "common.glsl"
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 
 layout(push_constant, scalar) uniform PC {
     uint64_t blocks_bda;   // [max_blocks, block_stride] floats
@@ -31,61 +33,127 @@ uint64_t state_bda(int s, uint m) {
 
 void main() {
     uint m = gl_WorkGroupID.x;
-    uint tid = gl_LocalInvocationID.x;
+    uint lane = gl_LocalInvocationID.x;
+    uint wy = gl_LocalInvocationID.y;
+    uint tid = wy * 32u + lane;
     int S = pc.n_blocks + 1;
+    int n_q = pc.n_queries;
+    float inv_sqrt_d = inversesqrt(float(pc.D));
+    bool vec4_ok = ((pc.D & 3) == 0);
 
-    // 1. Compute 1/RMS for each state s in [0..S-1]
-    for (int s = 0; s < S; ++s) {
-        F32Buf sp = F32Buf(state_bda(s, m));
-        float ss = 0.0;
-        for (uint d = tid; d < uint(pc.D); d += 256u) {
-            float v = sp.d[d];
-            ss += v * v;
+    // 1. Single fused pass over S states (8 warps process 8 states in parallel): compute 1/RMS + all query dot products
+    int s_iters = (S + 7) >> 3;
+    uint64_t qb0 = pc.queries_bda;
+    uint64_t qb1 = (n_q > 1) ? (pc.queries_bda + 1ul * uint64_t(pc.D) * 4ul) : qb0;
+    uint64_t qb2 = (n_q > 2) ? (pc.queries_bda + 2ul * uint64_t(pc.D) * 4ul) : qb0;
+    uint64_t qb3 = (n_q > 3) ? (pc.queries_bda + 3ul * uint64_t(pc.D) * 4ul) : qb0;
+
+    for (int si = 0; si < s_iters; ++si) {
+        int s = si * 8 + int(wy);
+        bool valid_s = (s < S);
+        float ss = 0.0, dt0 = 0.0, dt1 = 0.0, dt2 = 0.0, dt3 = 0.0;
+        if (valid_s) {
+            uint64_t sb = state_bda(s, m);
+            if (vec4_ok) {
+                F32x4Buf sp = F32x4Buf(sb);
+                F32x4Buf q0 = F32x4Buf(qb0);
+                F32x4Buf q1 = F32x4Buf(qb1);
+                F32x4Buf q2 = F32x4Buf(qb2);
+                F32x4Buf q3 = F32x4Buf(qb3);
+                uint d4_end = uint(pc.D) >> 2u;
+                for (uint d4 = lane; d4 < d4_end; d4 += 32u) {
+                    vec4 sv = sp.d[d4];
+                    ss += dot(sv, sv);
+                    dt0 += dot(sv, q0.d[d4]);
+                    if (n_q > 1) dt1 += dot(sv, q1.d[d4]);
+                    if (n_q > 2) dt2 += dot(sv, q2.d[d4]);
+                    if (n_q > 3) dt3 += dot(sv, q3.d[d4]);
+                }
+            } else {
+                F32Buf sp = F32Buf(sb);
+                F32Buf q0 = F32Buf(qb0);
+                F32Buf q1 = F32Buf(qb1);
+                F32Buf q2 = F32Buf(qb2);
+                F32Buf q3 = F32Buf(qb3);
+                for (uint d = lane; d < uint(pc.D); d += 32u) {
+                    float sv = sp.d[d];
+                    ss += sv * sv;
+                    dt0 += sv * q0.d[d];
+                    if (n_q > 1) dt1 += sv * q1.d[d];
+                    if (n_q > 2) dt2 += sv * q2.d[d];
+                    if (n_q > 3) dt3 += sv * q3.d[d];
+                }
+            }
         }
-        float tot = wg_sum(ss);
-        if (tid == 0u) s_inv[s] = inversesqrt(tot / float(pc.D) + pc.rms_eps);
+        float tot = row32_sum(ss, lane, wy);
+        float inv = valid_s ? inversesqrt(tot / float(pc.D) + pc.rms_eps) : 0.0;
+        float r0 = row32_sum(dt0, lane, wy);
+        float r1 = (n_q > 1) ? row32_sum(dt1, lane, wy) : 0.0;
+        float r2 = (n_q > 2) ? row32_sum(dt2, lane, wy) : 0.0;
+        float r3 = (n_q > 3) ? row32_sum(dt3, lane, wy) : 0.0;
+        if (lane == 0u && valid_s) {
+            s_inv[s] = inv;
+            float fac = inv * inv_sqrt_d;
+            s_probs[0][s] = r0 * fac;
+            if (n_q > 1) s_probs[1][s] = r1 * fac;
+            if (n_q > 2) s_probs[2][s] = r2 * fac;
+            if (n_q > 3) s_probs[3][s] = r3 * fac;
+        }
     }
     barrier();
 
-    // 2. Scores & softmax per query q
-    float inv_sqrt_d = inversesqrt(float(pc.D));
-    for (int q = 0; q < pc.n_queries; ++q) {
-        F32Buf qv = F32Buf(pc.queries_bda + uint64_t(q) * uint64_t(pc.D) * 4ul);
+    // 2. Softmax per query in parallel (warps 0..n_q-1), premultiplying s_inv[s] into s_probs[q][s]
+    if (int(wy) < n_q && lane == 0u) {
+        int q = int(wy);
+        float mx = s_probs[q][0];
+        for (int s = 1; s < S; ++s) mx = max(mx, s_probs[q][s]);
+        float es = 0.0;
         for (int s = 0; s < S; ++s) {
-            F32Buf sp = F32Buf(state_bda(s, m));
-            float inv = s_inv[s];
-            float dt = 0.0;
-            for (uint d = tid; d < uint(pc.D); d += 256u) {
-                dt += (sp.d[d] * inv) * qv.d[d];
-            }
-            float sum_dt = wg_sum(dt);
-            if (tid == 0u) s_probs[q][s] = sum_dt * inv_sqrt_d;
+            float e = exp(s_probs[q][s] - mx);
+            s_probs[q][s] = e;
+            es += e;
         }
-        barrier();
-        if (tid == 0u) {
-            float mx = s_probs[q][0];
-            for (int s = 1; s < S; ++s) mx = max(mx, s_probs[q][s]);
-            float es = 0.0;
-            for (int s = 0; s < S; ++s) {
-                s_probs[q][s] = exp(s_probs[q][s] - mx);
-                es += s_probs[q][s];
-            }
-            float inv_es = 1.0 / es;
-            for (int s = 0; s < S; ++s) s_probs[q][s] *= inv_es;
-        }
-        barrier();
+        float inv_es = 1.0 / es;
+        for (int s = 0; s < S; ++s) s_probs[q][s] = (s_probs[q][s] * inv_es) * s_inv[s];
     }
+    barrier();
 
-    // 3. Weighted sum of normed states
-    for (int q = 0; q < pc.n_queries; ++q) {
-        F32Buf ob = F32Buf(pc.out_bda + (uint64_t(q) * uint64_t(pc.out_q_stride) + uint64_t(m) * uint64_t(pc.out_m_stride)) * 4ul);
-        for (uint d = tid; d < uint(pc.D); d += 256u) {
-            float acc = 0.0;
+    // 3. Single fused pass writing all n_q query outputs from one read of each state
+    uint64_t ob0 = pc.out_bda + (uint64_t(m) * uint64_t(pc.out_m_stride)) * 4ul;
+    uint64_t ob1 = (n_q > 1) ? (ob0 + 1ul * uint64_t(pc.out_q_stride) * 4ul) : ob0;
+    uint64_t ob2 = (n_q > 2) ? (ob0 + 2ul * uint64_t(pc.out_q_stride) * 4ul) : ob0;
+    uint64_t ob3 = (n_q > 3) ? (ob0 + 3ul * uint64_t(pc.out_q_stride) * 4ul) : ob0;
+
+    if (vec4_ok) {
+        uint d4_end = uint(pc.D) >> 2u;
+        for (uint d4 = tid; d4 < d4_end; d4 += 256u) {
+            vec4 acc0 = vec4(0.0), acc1 = vec4(0.0), acc2 = vec4(0.0), acc3 = vec4(0.0);
             for (int s = 0; s < S; ++s) {
-                F32Buf sp = F32Buf(state_bda(s, m));
-                acc += (s_probs[q][s] * s_inv[s]) * sp.d[d];
+                vec4 sv = F32x4Buf(state_bda(s, m)).d[d4];
+                acc0 += s_probs[0][s] * sv;
+                if (n_q > 1) acc1 += s_probs[1][s] * sv;
+                if (n_q > 2) acc2 += s_probs[2][s] * sv;
+                if (n_q > 3) acc3 += s_probs[3][s] * sv;
             }
-            ob.d[d] = acc;
+            F32x4Buf(ob0).d[d4] = acc0;
+            if (n_q > 1) F32x4Buf(ob1).d[d4] = acc1;
+            if (n_q > 2) F32x4Buf(ob2).d[d4] = acc2;
+            if (n_q > 3) F32x4Buf(ob3).d[d4] = acc3;
+        }
+    } else {
+        for (uint d = tid; d < uint(pc.D); d += 256u) {
+            float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+            for (int s = 0; s < S; ++s) {
+                float sv = F32Buf(state_bda(s, m)).d[d];
+                acc0 += s_probs[0][s] * sv;
+                if (n_q > 1) acc1 += s_probs[1][s] * sv;
+                if (n_q > 2) acc2 += s_probs[2][s] * sv;
+                if (n_q > 3) acc3 += s_probs[3][s] * sv;
+            }
+            F32Buf(ob0).d[d] = acc0;
+            if (n_q > 1) F32Buf(ob1).d[d] = acc1;
+            if (n_q > 2) F32Buf(ob2).d[d] = acc2;
+            if (n_q > 3) F32Buf(ob3).d[d] = acc3;
         }
     }
 }

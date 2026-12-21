@@ -144,7 +144,7 @@ uint wg_min_u32(uint v) {
     return mn;
 }
 
-shared float g_row32_red[4][32];
+shared float g_row32_red[8][32];
 
 float row32_sum(float v, uint lane, uint wy) {
     g_row32_red[wy][lane] = v;
@@ -199,12 +199,12 @@ uint16_t load_u16_unaligned(uint64_t addr) {
 
 float e4m3_to_f32(uint c) {
     uint mag = c & 0x7Fu;
-    if (mag == 0x7Fu) return 0.0;
     uint exp = mag >> 3u;
     uint man = mag & 7u;
     float v = (exp == 0u) ? (float(man) * (1.0 / 512.0))
                           : uintBitsToFloat(((exp + 120u) << 23u) | (man << 20u));
-    return ((c & 0x80u) != 0u) ? -v : v;
+    v = (mag == 0x7Fu) ? 0.0 : v;
+    return uintBitsToFloat(floatBitsToUint(v) ^ ((c & 0x80u) << 24u));
 }
 
 uint8_t f32_to_fp8_e4m3(float x) {
@@ -514,6 +514,50 @@ float sk_dot8_s3(uint64_t sb_addr, uint lane, vec4 xv0, vec4 xv1, float xsum) {
                    float(((b16 >> 12u) & 3u) | (((hb >> 6u) & 1u) << 2u)),
                    float((b16 >> 14u)        | (((hb >> 7u) & 1u) << 2u)));
     return (acc + dot(q1, xv1) - 3.5 * xsum) * eff;
+}
+
+float sk_dot8_s6(uint64_t sb_addr, uint lane, vec4 xv0, vec4 xv1, float xsum) {
+    float eff = sk_load_sub_scale(sb_addr, lane >> 3u);
+    uint64_t pl_addr = sb_addr + 6ul;
+    uint lo32;
+    if ((pl_addr & 2ul) == 0ul) {
+        lo32 = U32Buf(pl_addr).d[lane];
+    } else {
+        U16Buf p16 = U16Buf(pl_addr);
+        lo32 = uint(p16.d[2u * lane]) | (uint(p16.d[2u * lane + 1u]) << 16u);
+    }
+    uint hi16 = uint(U16Buf(pl_addr + 128ul).d[lane]);
+    vec4 q0 = vec4(float((lo32 & 15u)          | ((hi16 & 3u) << 4u)),
+                   float(((lo32 >> 4u) & 15u)  | (((hi16 >> 2u) & 3u) << 4u)),
+                   float(((lo32 >> 8u) & 15u)  | (((hi16 >> 4u) & 3u) << 4u)),
+                   float(((lo32 >> 12u) & 15u) | (((hi16 >> 6u) & 3u) << 4u)));
+    float acc = dot(q0, xv0);
+    vec4 q1 = vec4(float(((lo32 >> 16u) & 15u) | (((hi16 >> 8u) & 3u) << 4u)),
+                   float(((lo32 >> 20u) & 15u) | (((hi16 >> 10u) & 3u) << 4u)),
+                   float(((lo32 >> 24u) & 15u) | (((hi16 >> 12u) & 3u) << 4u)),
+                   float((lo32 >> 28u)         | ((hi16 >> 14u) << 4u)));
+    return (acc + dot(q1, xv1) - 31.5 * xsum) * eff;
+}
+
+void sk_decode8_s6(uint64_t sb_addr, uint lane, out vec4 w0, out vec4 w1) {
+    float eff = sk_load_sub_scale(sb_addr, lane >> 3u);
+    uint64_t pl_addr = sb_addr + 6ul;
+    uint lo32;
+    if ((pl_addr & 2ul) == 0ul) {
+        lo32 = U32Buf(pl_addr).d[lane];
+    } else {
+        U16Buf p16 = U16Buf(pl_addr);
+        lo32 = uint(p16.d[2u * lane]) | (uint(p16.d[2u * lane + 1u]) << 16u);
+    }
+    uint hi16 = uint(U16Buf(pl_addr + 128ul).d[lane]);
+    w0 = (vec4(float((lo32 & 15u)          | ((hi16 & 3u) << 4u)),
+               float(((lo32 >> 4u) & 15u)  | (((hi16 >> 2u) & 3u) << 4u)),
+               float(((lo32 >> 8u) & 15u)  | (((hi16 >> 4u) & 3u) << 4u)),
+               float(((lo32 >> 12u) & 15u) | (((hi16 >> 6u) & 3u) << 4u))) - 31.5) * eff;
+    w1 = (vec4(float(((lo32 >> 16u) & 15u) | (((hi16 >> 8u) & 3u) << 4u)),
+               float(((lo32 >> 20u) & 15u) | (((hi16 >> 10u) & 3u) << 4u)),
+               float(((lo32 >> 24u) & 15u) | (((hi16 >> 12u) & 3u) << 4u)),
+               float((lo32 >> 28u)         | ((hi16 >> 14u) << 4u))) - 31.5) * eff;
 }
 
 // Decode 1 weight at element j in [0..255] from a super-block at 64-bit device address sb_addr.
