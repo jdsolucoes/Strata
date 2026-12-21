@@ -390,9 +390,9 @@ inline bool run_gpu_kernel_selfcheck(VkContext& ctx, InkVkPipelines& pipes, std:
         if (ok) {
             ok = ctx.begin_cmd(err);
             PcLinearDense pcb{dx.bda, dwb.bda, dyb.bda, 0, M, N, K, ink2::F_BF16, N, 0, N};
-            ctx.dispatch(pipes.linear_dense, N, (M + 3) / 4, 1, &pcb, sizeof(pcb));
+            ctx.dispatch(pipes.linear_dense, (N + 1) / 2, (M + 3) / 4, 1, &pcb, sizeof(pcb));
             PcLinearDense pcq{dx.bda, dwq.bda, dyq.bda, 0, M, N, K, ink2::F_Q8ROW, N, 0, N};
-            ctx.dispatch(pipes.linear_dense, N, (M + 3) / 4, 1, &pcq, sizeof(pcq));
+            ctx.dispatch(pipes.linear_dense, (N + 1) / 2, (M + 3) / 4, 1, &pcq, sizeof(pcq));
             ok = ok && ctx.submit_and_wait(err);
         }
         std::vector<float> got_b(ref_bf16.size()), got_q(ref_q8.size());

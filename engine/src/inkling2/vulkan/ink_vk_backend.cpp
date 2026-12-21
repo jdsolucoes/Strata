@@ -809,7 +809,7 @@ private:
             ctx_.dispatch(pipes_.linear_sk, static_cast<uint32_t>(N), static_cast<uint32_t>((M + 3) / 4), 1, &pc, sizeof(pc));
         } else {
             PcLinearDense pc{x_bda, w.bda, y_bda, row_idx_bda, M, N, K, w.fmt, w.rows, row_off, ys};
-            ctx_.dispatch(pipes_.linear_dense, static_cast<uint32_t>(N), static_cast<uint32_t>((M + 3) / 4), 1, &pc, sizeof(pc));
+            ctx_.dispatch(pipes_.linear_dense, static_cast<uint32_t>((N + 1) / 2), static_cast<uint32_t>((M + 3) / 4), 1, &pc, sizeof(pc));
         }
     }
 

@@ -1,9 +1,10 @@
 // relpos_gqa.comp - 24:8 GQA Online-Softmax Attention with learned RelPos bias + per-query sink + sigmoid gate
-// Grid: (n_head, B, 1), local_size_x = 32 (4 elements per lane -> HD=128; single-subgroup zero-barrier QK dot on wave32/wave64).
+// Grid: (n_head, B, 1), local_size = (32, 4, 1) -> 4-way split-KV across 4 warps/WG with vec4 loads (HD=128).
+// Zero barriers inside the KV loop on both wave32 (NVIDIA) and wave64 (AMD), plus portable smem fallback.
 #version 460
 #include "common.glsl"
 
-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(push_constant, scalar) uniform PC {
     uint64_t q_bda;
@@ -28,11 +29,43 @@ const int HD = 128;
 const int D_REL = 16;
 
 shared float s_rel[1025];
+shared float s_m[4];
+shared float s_s[4];
+shared vec4  s_o[4][32];
+#if !STRATA_USE_SUBGROUP_ARITH
+shared float s_dot[4][32];
+#endif
+
+// Reduce one float across the 32 lanes belonging to row wy (0..3) without barriers in subgroup mode.
+float row32_sum(float v, uint j, uint wy) {
+#if STRATA_USE_SUBGROUP_ARITH
+    if (gl_SubgroupSize <= 32u) {
+        return subgroupAdd(v);
+    }
+    // wave64: two wy rows (even, odd) share one 64-lane subgroup.
+    bool is_odd = ((wy & 1u) != 0u);
+    float d0 = subgroupAdd(is_odd ? 0.0 : v);
+    float d1 = subgroupAdd(is_odd ? v : 0.0);
+    return is_odd ? d1 : d0;
+#else
+    s_dot[wy][j] = v;
+    barrier();
+    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+        if (j < stride) s_dot[wy][j] += s_dot[wy][j + stride];
+        barrier();
+    }
+    float res = s_dot[wy][0u];
+    barrier();
+    return res;
+#endif
+}
 
 void main() {
     int h = int(gl_WorkGroupID.x);
     int b = int(gl_WorkGroupID.y);
     uint j = gl_LocalInvocationID.x;
+    uint wy = gl_LocalInvocationID.y;
+    uint tid = wy * 32u + j;
 
     int n_head = (pc.n_head_kv_packed >> 16) & 0xFFFF;
     int n_kv = pc.n_head_kv_packed & 0xFFFF;
@@ -49,7 +82,7 @@ void main() {
     for (int rc = 0; rc < D_REL; ++rc) rvec[rc] = r_buf.d[uint(rc)];
 
     int max_d = min(pos, rel_extent - 1);
-    for (int d = int(j); d <= max_d; d += 32) {
+    for (int d = int(tid); d <= max_d; d += 128) {
         float s = 0.0;
         for (int rc = 0; rc < D_REL; ++rc) {
             F32Buf rp = F32Buf(pc.rel_proj_bda + uint64_t(rc) * uint64_t(rel_extent) * 4ul);
@@ -57,15 +90,16 @@ void main() {
         }
         s_rel[d] = s;
     }
-    if (j == 0u) s_rel[rel_extent] = 0.0;
+    if (tid == 0u) s_rel[rel_extent] = 0.0;
     barrier();
 
     uint64_t qh_off = (uint64_t(b) * uint64_t(n_head) + uint64_t(h)) * uint64_t(HD) * 4ul;
     vec4 qv = F32x4Buf(pc.q_bda + qh_off).d[j];
     float attn_scale = inversesqrt(float(HD));
 
-    float h_max = F32Buf(pc.sinks_bda + (uint64_t(b) * uint64_t(n_head) + uint64_t(h)) * 4ul).d[0u];
-    float h_sum = 1.0;
+    float sink = F32Buf(pc.sinks_bda + (uint64_t(b) * uint64_t(n_head) + uint64_t(h)) * 4ul).d[0u];
+    float h_max = (wy == 0u) ? sink : -3.402823466e+38;
+    float h_sum = (wy == 0u) ? 1.0 : 0.0;
     vec4 o_acc = vec4(0.0);
 
     int kvh = h / (n_head / n_kv);
@@ -73,13 +107,13 @@ void main() {
     int k_start = is_swa ? max(0, pos - swa_win + 1) : 0;
 
     if (!kv_fp8) {
-        for (int kp = k_start; kp <= pos; ++kp) {
+        for (int kp = k_start + int(wy); kp <= pos; kp += 4) {
             int rpos = is_swa ? (kp % pc.kv_stride) : kp;
             uint64_t koff = ((uint64_t(slot) * uint64_t(pc.kv_stride) + uint64_t(rpos)) * uint64_t(kv_dim)
                           + uint64_t(kvh * HD)) * 2ul;
             U32Buf kb = U32Buf(pc.kv_k_bda + koff);
             vec4 kv = vec4(unpackHalf2x16(kb.d[2u * j]), unpackHalf2x16(kb.d[2u * j + 1u]));
-            float dot_qk = wg_sum(dot(qv, kv));
+            float dot_qk = row32_sum(dot(qv, kv), j, wy);
             int dist = min(pos - kp, rel_extent);
             float sc = dot_qk * attn_scale + s_rel[dist];
             U32Buf vb = U32Buf(pc.kv_v_bda + koff);
@@ -97,7 +131,7 @@ void main() {
             }
         }
     } else {
-        for (int kp = k_start; kp <= pos; ++kp) {
+        for (int kp = k_start + int(wy); kp <= pos; kp += 4) {
             int rpos = is_swa ? (kp % pc.kv_stride) : kp;
             uint64_t tok_slot = uint64_t(slot) * uint64_t(pc.kv_stride) + uint64_t(rpos);
             uint64_t koff = tok_slot * uint64_t(kv_dim) + uint64_t(kvh * HD);
@@ -109,7 +143,7 @@ void main() {
                 e4m3_to_f32(k4 >> 24u)
             );
             float ksc = F32Buf(pc.kv_ks_bda + tok_slot * 4ul).d[0u];
-            float dot_qk = wg_sum(dot(qv, kv)) * ksc;
+            float dot_qk = row32_sum(dot(qv, kv), j, wy) * ksc;
             int dist = min(pos - kp, rel_extent);
             float sc = dot_qk * attn_scale + s_rel[dist];
             float vsc = F32Buf(pc.kv_vs_bda + tok_slot * 4ul).d[0u];
@@ -134,7 +168,26 @@ void main() {
         }
     }
 
-    vec4 gv = F32x4Buf(pc.gate_bda + qh_off).d[j];
-    vec4 sig = 1.0 / (1.0 + exp(-gv));
-    F32x4Buf(pc.out_bda + qh_off).d[j] = (o_acc / h_sum) * sig;
+    if (j == 0u) {
+        s_m[wy] = h_max;
+        s_s[wy] = h_sum;
+    }
+    s_o[wy][j] = o_acc;
+    barrier();
+
+    if (wy == 0u) {
+        float gm = max(max(s_m[0], s_m[1]), max(s_m[2], s_m[3]));
+        float gs = 0.0;
+        vec4 go = vec4(0.0);
+        for (uint w = 0u; w < 4u; ++w) {
+            if (s_s[w] > 0.0) {
+                float fac = exp(s_m[w] - gm);
+                gs += s_s[w] * fac;
+                go += s_o[w][j] * fac;
+            }
+        }
+        vec4 gv = F32x4Buf(pc.gate_bda + qh_off).d[j];
+        vec4 sig = 1.0 / (1.0 + exp(-gv));
+        F32x4Buf(pc.out_bda + qh_off).d[j] = (go / gs) * sig;
+    }
 }

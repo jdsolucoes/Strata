@@ -1,5 +1,5 @@
 // linear_dense.comp - Dense linear Y[M, N] = X[M, K] @ W[N, K]^T for F32 / BF16 / F16 / Q8_ROW
-// Grid: (N, ceil(M / 4), 1), local_size_x = 64 (1 output row x up to 4 tokens per workgroup).
+// Grid: (ceil(N / 2), ceil(M / 4), 1), local_size_x = 64 (2 output rows x up to 4 tokens per workgroup).
 #version 460
 #include "common.glsl"
 
@@ -20,10 +20,12 @@ layout(push_constant, scalar) uniform PC {
 } pc;
 
 void main() {
-    int n_loc = int(gl_WorkGroupID.x);
+    int n_loc0 = int(gl_WorkGroupID.x) * 2;
     int t0 = int(gl_WorkGroupID.y) * 4;
-    if (n_loc >= pc.N || t0 >= pc.M) return;
-    int n = pc.row_off + n_loc;
+    if (n_loc0 >= pc.N || t0 >= pc.M) return;
+    bool has_n1 = (n_loc0 + 1 < pc.N);
+    int n0 = pc.row_off + n_loc0;
+    int n1 = n0 + 1;
 
     uint tid = gl_LocalInvocationID.x;
     int mm = min(4, pc.M - t0);
@@ -43,146 +45,160 @@ void main() {
     F32Buf x2 = F32Buf(mm > 2 ? xbda[2] : xbda[0]);
     F32Buf x3 = F32Buf(mm > 3 ? xbda[3] : xbda[0]);
 
-    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    float a0[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    float a1[4] = float[4](0.0, 0.0, 0.0, 0.0);
     bool vec4_ok = ((pc.K & 3) == 0);
 
     if (pc.fmt == FMT_Q8ROW) {
         F32Buf sc = F32Buf(pc.w_bda);
-        uint64_t qs_bda = pc.w_bda + uint64_t(pc.W_rows_total) * 4ul + uint64_t(n) * uint64_t(pc.K);
-        float row_sc = sc.d[uint(n)];
+        uint64_t qbase = pc.w_bda + uint64_t(pc.W_rows_total) * 4ul;
+        uint64_t qs0 = qbase + uint64_t(n0) * uint64_t(pc.K);
+        uint64_t qs1 = has_n1 ? (qs0 + uint64_t(pc.K)) : qs0;
+        float sc0 = sc.d[uint(n0)];
+        float sc1 = has_n1 ? sc.d[uint(n1)] : 0.0;
         if (vec4_ok) {
-            I32Buf w32 = I32Buf(qs_bda);
+            I32Buf w0_32 = I32Buf(qs0);
+            I32Buf w1_32 = I32Buf(qs1);
             F32x4Buf x0_4 = F32x4Buf(xbda[0]);
             F32x4Buf x1_4 = F32x4Buf(mm > 1 ? xbda[1] : xbda[0]);
             F32x4Buf x2_4 = F32x4Buf(mm > 2 ? xbda[2] : xbda[0]);
             F32x4Buf x3_4 = F32x4Buf(mm > 3 ? xbda[3] : xbda[0]);
             uint k4_end = uint(pc.K) >> 2u;
             for (uint k4 = tid; k4 < k4_end; k4 += 64u) {
-                int q = w32.d[k4];
-                vec4 wv = vec4(
-                    float(bitfieldExtract(q, 0, 8)),
-                    float(bitfieldExtract(q, 8, 8)),
-                    float(bitfieldExtract(q, 16, 8)),
-                    float(bitfieldExtract(q, 24, 8))
-                );
-                acc0 += dot(wv, x0_4.d[k4]);
-                if (mm > 1) acc1 += dot(wv, x1_4.d[k4]);
-                if (mm > 2) acc2 += dot(wv, x2_4.d[k4]);
-                if (mm > 3) acc3 += dot(wv, x3_4.d[k4]);
+                int q0 = w0_32.d[k4];
+                vec4 wv0 = vec4(float(bitfieldExtract(q0, 0, 8)), float(bitfieldExtract(q0, 8, 8)),
+                                float(bitfieldExtract(q0, 16, 8)), float(bitfieldExtract(q0, 24, 8)));
+                int q1 = has_n1 ? w1_32.d[k4] : 0;
+                vec4 wv1 = has_n1 ? vec4(float(bitfieldExtract(q1, 0, 8)), float(bitfieldExtract(q1, 8, 8)),
+                                         float(bitfieldExtract(q1, 16, 8)), float(bitfieldExtract(q1, 24, 8))) : vec4(0.0);
+                vec4 xv = x0_4.d[k4];
+                a0[0] += dot(wv0, xv); if (has_n1) a1[0] += dot(wv1, xv);
+                if (mm > 1) { xv = x1_4.d[k4]; a0[1] += dot(wv0, xv); if (has_n1) a1[1] += dot(wv1, xv); }
+                if (mm > 2) { xv = x2_4.d[k4]; a0[2] += dot(wv0, xv); if (has_n1) a1[2] += dot(wv1, xv); }
+                if (mm > 3) { xv = x3_4.d[k4]; a0[3] += dot(wv0, xv); if (has_n1) a1[3] += dot(wv1, xv); }
             }
-            acc0 *= row_sc;
-            if (mm > 1) acc1 *= row_sc;
-            if (mm > 2) acc2 *= row_sc;
-            if (mm > 3) acc3 *= row_sc;
+            for (int i = 0; i < mm; ++i) { a0[i] *= sc0; if (has_n1) a1[i] *= sc1; }
         } else {
-            I8Buf qs = I8Buf(qs_bda);
+            I8Buf w0 = I8Buf(qs0);
+            I8Buf w1 = I8Buf(qs1);
             for (uint k = tid; k < uint(pc.K); k += 64u) {
-                float wv = float(int(qs.d[k])) * row_sc;
-                acc0 += wv * x0.d[k];
-                if (mm > 1) acc1 += wv * x1.d[k];
-                if (mm > 2) acc2 += wv * x2.d[k];
-                if (mm > 3) acc3 += wv * x3.d[k];
+                float wv0 = float(int(w0.d[k])) * sc0;
+                float wv1 = has_n1 ? (float(int(w1.d[k])) * sc1) : 0.0;
+                float xv = x0.d[k]; a0[0] += wv0 * xv; if (has_n1) a1[0] += wv1 * xv;
+                if (mm > 1) { xv = x1.d[k]; a0[1] += wv0 * xv; if (has_n1) a1[1] += wv1 * xv; }
+                if (mm > 2) { xv = x2.d[k]; a0[2] += wv0 * xv; if (has_n1) a1[2] += wv1 * xv; }
+                if (mm > 3) { xv = x3.d[k]; a0[3] += wv0 * xv; if (has_n1) a1[3] += wv1 * xv; }
             }
         }
     } else if (pc.fmt == FMT_BF16) {
-        uint64_t w_addr = pc.w_bda + uint64_t(n) * uint64_t(pc.K) * 2ul;
+        uint64_t w0_addr = pc.w_bda + uint64_t(n0) * uint64_t(pc.K) * 2ul;
+        uint64_t w1_addr = has_n1 ? (w0_addr + uint64_t(pc.K) * 2ul) : w0_addr;
         if (vec4_ok) {
-            U32Buf w32 = U32Buf(w_addr);
+            U32Buf w0_32 = U32Buf(w0_addr);
+            U32Buf w1_32 = U32Buf(w1_addr);
             F32x4Buf x0_4 = F32x4Buf(xbda[0]);
             F32x4Buf x1_4 = F32x4Buf(mm > 1 ? xbda[1] : xbda[0]);
             F32x4Buf x2_4 = F32x4Buf(mm > 2 ? xbda[2] : xbda[0]);
             F32x4Buf x3_4 = F32x4Buf(mm > 3 ? xbda[3] : xbda[0]);
             uint k4_end = uint(pc.K) >> 2u;
             for (uint k4 = tid; k4 < k4_end; k4 += 64u) {
-                uint p0 = w32.d[k4 * 2u];
-                uint p1 = w32.d[k4 * 2u + 1u];
-                vec4 wv = vec4(
-                    uintBitsToFloat((p0 & 0xFFFFu) << 16u),
-                    uintBitsToFloat(p0 & 0xFFFF0000u),
-                    uintBitsToFloat((p1 & 0xFFFFu) << 16u),
-                    uintBitsToFloat(p1 & 0xFFFF0000u)
-                );
-                acc0 += dot(wv, x0_4.d[k4]);
-                if (mm > 1) acc1 += dot(wv, x1_4.d[k4]);
-                if (mm > 2) acc2 += dot(wv, x2_4.d[k4]);
-                if (mm > 3) acc3 += dot(wv, x3_4.d[k4]);
+                uint p0 = w0_32.d[k4 * 2u], p1 = w0_32.d[k4 * 2u + 1u];
+                vec4 wv0 = vec4(uintBitsToFloat((p0 & 0xFFFFu) << 16u), uintBitsToFloat(p0 & 0xFFFF0000u),
+                                uintBitsToFloat((p1 & 0xFFFFu) << 16u), uintBitsToFloat(p1 & 0xFFFF0000u));
+                uint q0 = has_n1 ? w1_32.d[k4 * 2u] : 0u;
+                uint q1 = has_n1 ? w1_32.d[k4 * 2u + 1u] : 0u;
+                vec4 wv1 = has_n1 ? vec4(uintBitsToFloat((q0 & 0xFFFFu) << 16u), uintBitsToFloat(q0 & 0xFFFF0000u),
+                                         uintBitsToFloat((q1 & 0xFFFFu) << 16u), uintBitsToFloat(q1 & 0xFFFF0000u)) : vec4(0.0);
+                vec4 xv = x0_4.d[k4];
+                a0[0] += dot(wv0, xv); if (has_n1) a1[0] += dot(wv1, xv);
+                if (mm > 1) { xv = x1_4.d[k4]; a0[1] += dot(wv0, xv); if (has_n1) a1[1] += dot(wv1, xv); }
+                if (mm > 2) { xv = x2_4.d[k4]; a0[2] += dot(wv0, xv); if (has_n1) a1[2] += dot(wv1, xv); }
+                if (mm > 3) { xv = x3_4.d[k4]; a0[3] += dot(wv0, xv); if (has_n1) a1[3] += dot(wv1, xv); }
             }
         } else {
-            U16Buf w = U16Buf(w_addr);
+            U16Buf w0 = U16Buf(w0_addr);
+            U16Buf w1 = U16Buf(w1_addr);
             for (uint k = tid; k < uint(pc.K); k += 64u) {
-                float wv = bf16_to_f32(w.d[k]);
-                acc0 += wv * x0.d[k];
-                if (mm > 1) acc1 += wv * x1.d[k];
-                if (mm > 2) acc2 += wv * x2.d[k];
-                if (mm > 3) acc3 += wv * x3.d[k];
+                float wv0 = bf16_to_f32(w0.d[k]);
+                float wv1 = has_n1 ? bf16_to_f32(w1.d[k]) : 0.0;
+                float xv = x0.d[k]; a0[0] += wv0 * xv; if (has_n1) a1[0] += wv1 * xv;
+                if (mm > 1) { xv = x1.d[k]; a0[1] += wv0 * xv; if (has_n1) a1[1] += wv1 * xv; }
+                if (mm > 2) { xv = x2.d[k]; a0[2] += wv0 * xv; if (has_n1) a1[2] += wv1 * xv; }
+                if (mm > 3) { xv = x3.d[k]; a0[3] += wv0 * xv; if (has_n1) a1[3] += wv1 * xv; }
             }
         }
     } else if (pc.fmt == FMT_F16) {
-        uint64_t w_addr = pc.w_bda + uint64_t(n) * uint64_t(pc.K) * 2ul;
+        uint64_t w0_addr = pc.w_bda + uint64_t(n0) * uint64_t(pc.K) * 2ul;
+        uint64_t w1_addr = has_n1 ? (w0_addr + uint64_t(pc.K) * 2ul) : w0_addr;
         if (vec4_ok) {
-            U32Buf w32 = U32Buf(w_addr);
+            U32Buf w0_32 = U32Buf(w0_addr);
+            U32Buf w1_32 = U32Buf(w1_addr);
             F32x4Buf x0_4 = F32x4Buf(xbda[0]);
             F32x4Buf x1_4 = F32x4Buf(mm > 1 ? xbda[1] : xbda[0]);
             F32x4Buf x2_4 = F32x4Buf(mm > 2 ? xbda[2] : xbda[0]);
             F32x4Buf x3_4 = F32x4Buf(mm > 3 ? xbda[3] : xbda[0]);
             uint k4_end = uint(pc.K) >> 2u;
             for (uint k4 = tid; k4 < k4_end; k4 += 64u) {
-                vec4 wv = vec4(unpackHalf2x16(w32.d[k4 * 2u]), unpackHalf2x16(w32.d[k4 * 2u + 1u]));
-                acc0 += dot(wv, x0_4.d[k4]);
-                if (mm > 1) acc1 += dot(wv, x1_4.d[k4]);
-                if (mm > 2) acc2 += dot(wv, x2_4.d[k4]);
-                if (mm > 3) acc3 += dot(wv, x3_4.d[k4]);
+                vec4 wv0 = vec4(unpackHalf2x16(w0_32.d[k4 * 2u]), unpackHalf2x16(w0_32.d[k4 * 2u + 1u]));
+                vec4 wv1 = has_n1 ? vec4(unpackHalf2x16(w1_32.d[k4 * 2u]), unpackHalf2x16(w1_32.d[k4 * 2u + 1u])) : vec4(0.0);
+                vec4 xv = x0_4.d[k4];
+                a0[0] += dot(wv0, xv); if (has_n1) a1[0] += dot(wv1, xv);
+                if (mm > 1) { xv = x1_4.d[k4]; a0[1] += dot(wv0, xv); if (has_n1) a1[1] += dot(wv1, xv); }
+                if (mm > 2) { xv = x2_4.d[k4]; a0[2] += dot(wv0, xv); if (has_n1) a1[2] += dot(wv1, xv); }
+                if (mm > 3) { xv = x3_4.d[k4]; a0[3] += dot(wv0, xv); if (has_n1) a1[3] += dot(wv1, xv); }
             }
         } else {
-            U16Buf w = U16Buf(w_addr);
+            U16Buf w0 = U16Buf(w0_addr);
+            U16Buf w1 = U16Buf(w1_addr);
             for (uint k = tid; k < uint(pc.K); k += 64u) {
-                float wv = fp16_to_f32(w.d[k]);
-                acc0 += wv * x0.d[k];
-                if (mm > 1) acc1 += wv * x1.d[k];
-                if (mm > 2) acc2 += wv * x2.d[k];
-                if (mm > 3) acc3 += wv * x3.d[k];
+                float wv0 = fp16_to_f32(w0.d[k]);
+                float wv1 = has_n1 ? fp16_to_f32(w1.d[k]) : 0.0;
+                float xv = x0.d[k]; a0[0] += wv0 * xv; if (has_n1) a1[0] += wv1 * xv;
+                if (mm > 1) { xv = x1.d[k]; a0[1] += wv0 * xv; if (has_n1) a1[1] += wv1 * xv; }
+                if (mm > 2) { xv = x2.d[k]; a0[2] += wv0 * xv; if (has_n1) a1[2] += wv1 * xv; }
+                if (mm > 3) { xv = x3.d[k]; a0[3] += wv0 * xv; if (has_n1) a1[3] += wv1 * xv; }
             }
         }
     } else if (pc.fmt == FMT_F32) {
-        uint64_t w_addr = pc.w_bda + uint64_t(n) * uint64_t(pc.K) * 4ul;
+        uint64_t w0_addr = pc.w_bda + uint64_t(n0) * uint64_t(pc.K) * 4ul;
+        uint64_t w1_addr = has_n1 ? (w0_addr + uint64_t(pc.K) * 4ul) : w0_addr;
         if (vec4_ok) {
-            F32x4Buf w4 = F32x4Buf(w_addr);
+            F32x4Buf w0_4 = F32x4Buf(w0_addr);
+            F32x4Buf w1_4 = F32x4Buf(w1_addr);
             F32x4Buf x0_4 = F32x4Buf(xbda[0]);
             F32x4Buf x1_4 = F32x4Buf(mm > 1 ? xbda[1] : xbda[0]);
             F32x4Buf x2_4 = F32x4Buf(mm > 2 ? xbda[2] : xbda[0]);
             F32x4Buf x3_4 = F32x4Buf(mm > 3 ? xbda[3] : xbda[0]);
             uint k4_end = uint(pc.K) >> 2u;
             for (uint k4 = tid; k4 < k4_end; k4 += 64u) {
-                vec4 wv = w4.d[k4];
-                acc0 += dot(wv, x0_4.d[k4]);
-                if (mm > 1) acc1 += dot(wv, x1_4.d[k4]);
-                if (mm > 2) acc2 += dot(wv, x2_4.d[k4]);
-                if (mm > 3) acc3 += dot(wv, x3_4.d[k4]);
+                vec4 wv0 = w0_4.d[k4];
+                vec4 wv1 = has_n1 ? w1_4.d[k4] : vec4(0.0);
+                vec4 xv = x0_4.d[k4];
+                a0[0] += dot(wv0, xv); if (has_n1) a1[0] += dot(wv1, xv);
+                if (mm > 1) { xv = x1_4.d[k4]; a0[1] += dot(wv0, xv); if (has_n1) a1[1] += dot(wv1, xv); }
+                if (mm > 2) { xv = x2_4.d[k4]; a0[2] += dot(wv0, xv); if (has_n1) a1[2] += dot(wv1, xv); }
+                if (mm > 3) { xv = x3_4.d[k4]; a0[3] += dot(wv0, xv); if (has_n1) a1[3] += dot(wv1, xv); }
             }
         } else {
-            F32Buf w = F32Buf(w_addr);
+            F32Buf w0 = F32Buf(w0_addr);
+            F32Buf w1 = F32Buf(w1_addr);
             for (uint k = tid; k < uint(pc.K); k += 64u) {
-                float wv = w.d[k];
-                acc0 += wv * x0.d[k];
-                if (mm > 1) acc1 += wv * x1.d[k];
-                if (mm > 2) acc2 += wv * x2.d[k];
-                if (mm > 3) acc3 += wv * x3.d[k];
+                float wv0 = w0.d[k];
+                float wv1 = has_n1 ? w1.d[k] : 0.0;
+                float xv = x0.d[k]; a0[0] += wv0 * xv; if (has_n1) a1[0] += wv1 * xv;
+                if (mm > 1) { xv = x1.d[k]; a0[1] += wv0 * xv; if (has_n1) a1[1] += wv1 * xv; }
+                if (mm > 2) { xv = x2.d[k]; a0[2] += wv0 * xv; if (has_n1) a1[2] += wv1 * xv; }
+                if (mm > 3) { xv = x3.d[k]; a0[3] += wv0 * xv; if (has_n1) a1[3] += wv1 * xv; }
             }
         }
     }
 
-    float s0 = wg_sum(acc0);
-    if (tid == 0u) F32Buf(pc.y_bda + uint64_t(t0) * uint64_t(pc.y_stride) * 4ul).d[uint(n)] = s0;
-    if (mm > 1) {
-        float s1 = wg_sum(acc1);
-        if (tid == 0u) F32Buf(pc.y_bda + uint64_t(t0 + 1) * uint64_t(pc.y_stride) * 4ul).d[uint(n)] = s1;
-    }
-    if (mm > 2) {
-        float s2 = wg_sum(acc2);
-        if (tid == 0u) F32Buf(pc.y_bda + uint64_t(t0 + 2) * uint64_t(pc.y_stride) * 4ul).d[uint(n)] = s2;
-    }
-    if (mm > 3) {
-        float s3 = wg_sum(acc3);
-        if (tid == 0u) F32Buf(pc.y_bda + uint64_t(t0 + 3) * uint64_t(pc.y_stride) * 4ul).d[uint(n)] = s3;
+    for (int i = 0; i < mm; ++i) {
+        float s0 = wg_sum(a0[i]);
+        if (tid == 0u) F32Buf(pc.y_bda + uint64_t(t0 + i) * uint64_t(pc.y_stride) * 4ul).d[uint(n0)] = s0;
+        if (has_n1) {
+            float s1 = wg_sum(a1[i]);
+            if (tid == 0u) F32Buf(pc.y_bda + uint64_t(t0 + i) * uint64_t(pc.y_stride) * 4ul).d[uint(n1)] = s1;
+        }
     }
 }
