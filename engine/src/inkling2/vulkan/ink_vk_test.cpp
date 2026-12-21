@@ -609,14 +609,126 @@ bool run_e2e_parity(int gpu_index, const ink2::InkModelFile& mf, std::string& er
     return true;
 }
 
+bool run_mgpu_parity(int primary_gpu, int peer_gpu, const ink2::InkModelFile& mf, std::string& err) {
+    using namespace ink2;
+    const int V = mf.m.c.vocab_unpadded;
+
+    BackendOpts cpu_opts;
+    cpu_opts.max_ctx = 64;
+    cpu_opts.parallel = 1;
+    cpu_opts.chunk = 8;
+    cpu_opts.kv_dtype = KvDtype::FP16;
+    cpu_opts.kv_dtype_auto = false;
+    cpu_opts.enable_dspark = false;
+
+    auto cpu = make_cpu_backend();
+    if (!cpu->init(mf, cpu_opts, err) || !cpu->alloc_slot(0, 64, KvDtype::FP16, err)) return false;
+
+    // 6-token prefill + 2 single-token decode steps (exercises both B > 1 and B == 1 on Primary + Peer + CPU!)
+    StepBatch prefill;
+    prefill.n_tokens = 6;
+    prefill.slot_ids.assign(6, 0);
+    prefill.pos = {0, 1, 2, 3, 4, 5};
+    prefill.token_ids = {1, 5, 13, 21, 34, 42};
+    prefill.img_embed_idx.assign(6, -1);
+    prefill.want_logits = {0, 0, 0, 0, 0, 1};
+
+    std::vector<float> cpu_pre(V), cpu_d0(V), cpu_d1(V);
+    if (!cpu->forward_batch(prefill, cpu_pre.data(), nullptr, err)) return false;
+    for (int step = 0; step < 2; ++step) {
+        StepBatch dec;
+        dec.n_tokens = 1;
+        dec.slot_ids = {0};
+        dec.pos = {6 + step};
+        dec.token_ids = {(step * 17 + 9) % V};
+        dec.img_embed_idx = {-1};
+        dec.want_logits = {1};
+        if (!cpu->forward_batch(dec, step == 0 ? cpu_d0.data() : cpu_d1.data(), nullptr, err)) return false;
+    }
+
+    // Mode A: 2-way split (Primary VRAM ~half + Peer VRAM ~half + 0 CPU RAM)
+    // Mode B: 3-way split (Primary VRAM ~third + Peer VRAM ~third + CPU RAM ~third)
+    // Mode C: 0 Primary VRAM + 100% Peer VRAM (exercises n_vram_u == 0 fast direct reduce path with Peer!)
+    struct Case {
+        const char* label;
+        double prim_gb;
+        int peer_max;
+        bool expect_ram_zero;
+    };
+    const Case cases[3] = {
+        {"mgpu_2way_prim_peer", 0.0015, -1, true},
+        {"mgpu_3way_prim_peer_cpu", 0.0012, 20, false},
+        {"mgpu_peer_only_0prim", 0.0, -1, true},
+    };
+    for (const auto& cs : cases) {
+        if (cs.peer_max >= 0) {
+            std::string v = std::to_string(cs.peer_max);
+            ::setenv("STRATA_VK_PEER_MAX_EXPERTS", v.c_str(), 1);
+        } else {
+            ::unsetenv("STRATA_VK_PEER_MAX_EXPERTS");
+        }
+        BackendOpts vk_opts = cpu_opts;
+        vk_opts.gpu_index = primary_gpu;
+        vk_opts.gpus = 2;
+        vk_opts.gpu_ids = {primary_gpu, peer_gpu};
+        vk_opts.vram_experts_gb = cs.prim_gb;
+
+        auto vk = make_vulkan_backend(&vk_opts);
+        if (!vk->init(mf, vk_opts, err) || !vk->alloc_slot(0, 64, KvDtype::FP16, err)) {
+            ::unsetenv("STRATA_VK_PEER_MAX_EXPERTS");
+            return false;
+        }
+        const auto st = vk->stats();
+        if (std::strcmp(vk->backend_name(), "vulkan-mgpu") != 0) {
+            ::unsetenv("STRATA_VK_PEER_MAX_EXPERTS");
+            err = std::string(cs.label) + ": expected backend_name vulkan-mgpu";
+            return false;
+        }
+        if (cs.expect_ram_zero && st.ram_experts_loaded != 0) {
+            ::unsetenv("STRATA_VK_PEER_MAX_EXPERTS");
+            err = std::string(cs.label) + ": expected 0 RAM experts, got " + std::to_string(st.ram_experts_loaded);
+            return false;
+        }
+        if (!cs.expect_ram_zero && st.ram_experts_loaded == 0) {
+            ::unsetenv("STRATA_VK_PEER_MAX_EXPERTS");
+            err = std::string(cs.label) + ": expected >0 RAM experts for 3-way split";
+            return false;
+        }
+
+        std::vector<float> vk_pre(V), vk_d0(V), vk_d1(V);
+        if (!vk->forward_batch(prefill, vk_pre.data(), nullptr, err)) { ::unsetenv("STRATA_VK_PEER_MAX_EXPERTS"); return false; }
+        for (int step = 0; step < 2; ++step) {
+            StepBatch dec;
+            dec.n_tokens = 1;
+            dec.slot_ids = {0};
+            dec.pos = {6 + step};
+            dec.token_ids = {(step * 17 + 9) % V};
+            dec.img_embed_idx = {-1};
+            dec.want_logits = {1};
+            if (!vk->forward_batch(dec, step == 0 ? vk_d0.data() : vk_d1.data(), nullptr, err)) {
+                ::unsetenv("STRATA_VK_PEER_MAX_EXPERTS");
+                return false;
+            }
+        }
+        ::unsetenv("STRATA_VK_PEER_MAX_EXPERTS");
+        if (!check_logits_close((std::string(cs.label) + "_prefill").c_str(), cpu_pre, vk_pre, 8e-3f, err)) return false;
+        if (!check_logits_close((std::string(cs.label) + "_dec0").c_str(), cpu_d0, vk_d0, 8e-3f, err)) return false;
+        if (!check_logits_close((std::string(cs.label) + "_dec1").c_str(), cpu_d1, vk_d1, 8e-3f, err)) return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     int only_gpu = -1;
+    int peer_gpu = -1;
     std::string check_model;
     for (int i = 1; i < argc; ++i) {
         if ((std::strcmp(argv[i], "--gpu") == 0 || std::strcmp(argv[i], "-g") == 0) && i + 1 < argc) {
             only_gpu = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--peer-gpu") == 0 && i + 1 < argc) {
+            peer_gpu = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--check-model") == 0 && i + 1 < argc) {
             check_model = argv[++i];
         }
@@ -912,6 +1024,19 @@ int main(int argc, char** argv) {
         }
         std::printf("[ink_vk_test] PASS GPU %d (kernels + 16-visit E2E + SWA wrap + hybrid + FP8 + ckpt): %s\n",
                     g, be->device_info().c_str());
+    }
+
+    // Heterogeneous dual-GPU MoE parity test (automatically runs when >=2 GPUs exist, or when --peer-gpu is given)
+    if (peer_gpu >= 0 || (only_gpu < 0 && count >= 2)) {
+        const int p0 = (only_gpu >= 0) ? only_gpu : static_cast<int>(count - 1);
+        const int p1 = (peer_gpu >= 0) ? peer_gpu : (p0 == 0 ? 1 : 0);
+        if (p0 != p1 && p0 < static_cast<int>(count) && p1 < static_cast<int>(count)) {
+            if (!run_mgpu_parity(p0, p1, mf, err)) {
+                std::fprintf(stderr, "[ink_vk_test] FAIL dual-GPU parity (%d+%d): %s\n", p0, p1, err.c_str());
+                return 1;
+            }
+            std::printf("[ink_vk_test] PASS dual-GPU heterogeneous MoE (%d + Peer %d: 2-way, 3-way, peer-only)\n", p0, p1);
+        }
     }
     return 0;
 }

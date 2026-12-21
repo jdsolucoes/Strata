@@ -74,6 +74,7 @@ struct VkContext {
 
     std::string device_name;
     int selected_gpu_index = 0;
+    uint32_t enumerated_gpu_count = 0;
     size_t vram_total_bytes = 0;
     size_t vram_allocated_bytes = 0;
 
@@ -217,9 +218,11 @@ struct VkContext {
         return false;
     }
 
-    bool init(int gpu_index, std::string& err) {
-        if (const char* env = std::getenv("STRATA_VK_GPU"); env && env[0]) {
-            gpu_index = std::atoi(env);
+    bool init(int gpu_index, std::string& err, bool allow_env_override = true) {
+        if (allow_env_override) {
+            if (const char* env = std::getenv("STRATA_VK_GPU"); env && env[0]) {
+                gpu_index = std::atoi(env);
+            }
         }
 
         VkApplicationInfo app{};
@@ -249,6 +252,7 @@ struct VkContext {
         std::vector<VkPhysicalDevice> devs(dev_count);
         vkEnumeratePhysicalDevices(instance, &dev_count, devs.data());
 
+        enumerated_gpu_count = dev_count;
         if (gpu_index < 0 || gpu_index >= static_cast<int>(dev_count)) {
             err = "Vulkan GPU index " + std::to_string(gpu_index) + " out of range (found " + std::to_string(dev_count) + " devices)";
             return false;

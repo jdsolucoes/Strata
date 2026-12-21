@@ -159,9 +159,10 @@ struct VkTensorRef {
     size_t bytes = 0;
 };
 
-// Simple bump-allocator into 256 MiB device slabs so weights never hit per-allocation limits
+// Simple bump-allocator into device slabs (default 256 MiB, configurable for small/peer GPUs)
 struct DeviceSlabPool {
     static constexpr size_t kSlabBytes = 256ULL << 20;
+    size_t slab_bytes = kSlabBytes;
     std::vector<VkBuf> slabs;
     size_t cur_off = 0;
 
@@ -174,7 +175,7 @@ struct DeviceSlabPool {
     bool alloc_and_upload(VkContext& ctx, const void* src, size_t bytes, uint64_t& out_bda, std::string& err) {
         const size_t aligned = std::max<size_t>(256, (bytes + 255u) & ~size_t(255u));
         if (slabs.empty() || cur_off + aligned > slabs.back().bytes) {
-            const size_t sz = std::max(kSlabBytes, aligned);
+            const size_t sz = std::max(slab_bytes, aligned);
             VkBuf nb{};
             if (!ctx.alloc_device(sz, nb, err)) return false;
             slabs.push_back(nb);
@@ -187,6 +188,28 @@ struct DeviceSlabPool {
         out_bda = cur.bda + cur_off;
         cur_off += aligned;
         return true;
+    }
+};
+
+// Lightweight MoE-only pipeline set for a heterogeneous secondary Peer GPU (zero trunk/KV/unembed)
+struct InkVkPeerPipelines {
+    VkPipeline moe_gu_situ = VK_NULL_HANDLE;
+    VkPipeline moe_gu_situ_b1 = VK_NULL_HANDLE;
+    VkPipeline moe_dn = VK_NULL_HANDLE;
+    VkPipeline moe_dn_b1 = VK_NULL_HANDLE;
+
+    bool init(VkContext& ctx, std::string& err) {
+        const bool use_sg = ctx.use_subgroup_arith;
+        auto mk = [&](const uint32_t* sg_code, size_t sg_bytes,
+                      const uint32_t* fb_code, size_t fb_bytes,
+                      VkPipeline& out, const char* name, uint32_t spec_u32) -> bool {
+            out = ctx.create_pipeline(use_sg ? sg_code : fb_code, use_sg ? sg_bytes : fb_bytes, err, name, spec_u32, true);
+            return out != VK_NULL_HANDLE;
+        };
+        return mk(spv::kSpv_moe_gu_situ, spv::kSpv_moe_gu_situ_bytes, spv::kSpv_moe_gu_situ_nosg, spv::kSpv_moe_gu_situ_nosg_bytes, moe_gu_situ, "peer_moe_gu_situ", 0u) &&
+               mk(spv::kSpv_moe_gu_situ, spv::kSpv_moe_gu_situ_bytes, spv::kSpv_moe_gu_situ_nosg, spv::kSpv_moe_gu_situ_nosg_bytes, moe_gu_situ_b1, "peer_moe_gu_situ", 1u) &&
+               mk(spv::kSpv_moe_dn, spv::kSpv_moe_dn_bytes, spv::kSpv_moe_dn_nosg, spv::kSpv_moe_dn_nosg_bytes, moe_dn, "peer_moe_dn", 0u) &&
+               mk(spv::kSpv_moe_dn, spv::kSpv_moe_dn_bytes, spv::kSpv_moe_dn_nosg, spv::kSpv_moe_dn_nosg_bytes, moe_dn_b1, "peer_moe_dn", 1u);
     }
 };
 

@@ -88,8 +88,8 @@ void main() {
                         uint byte_u = uint(pu.d[pbase + j]);
                         uint k0 = kbase + j * 2u;
                         float xv0 = x0.d[k0], xv1 = x0.d[k0 + 1u];
-                        bg += kE2M1[byte_g & 15u] * xv0 + kE2M1[byte_g >> 4u] * xv1;
-                        bu += kE2M1[byte_u & 15u] * xv0 + kE2M1[byte_u >> 4u] * xv1;
+                        bg += e2m1_to_f32(byte_g & 15u) * xv0 + e2m1_to_f32(byte_g >> 4u) * xv1;
+                        bu += e2m1_to_f32(byte_u & 15u) * xv0 + e2m1_to_f32(byte_u >> 4u) * xv1;
                     }
                     ag0 += bg * sc_g; au0 += bu * sc_u;
                 }
@@ -208,8 +208,8 @@ void main() {
                 for (uint j = 0u; j < 8u; ++j) {
                     uint byte_g = uint(pg.d[pbase + j]);
                     uint byte_u = uint(pu.d[pbase + j]);
-                    float wg0 = kE2M1[byte_g & 15u], wg1 = kE2M1[byte_g >> 4u];
-                    float wu0 = kE2M1[byte_u & 15u], wu1 = kE2M1[byte_u >> 4u];
+                    float wg0 = e2m1_to_f32(byte_g & 15u), wg1 = e2m1_to_f32(byte_g >> 4u);
+                    float wu0 = e2m1_to_f32(byte_u & 15u), wu1 = e2m1_to_f32(byte_u >> 4u);
                     uint k0 = kbase + j * 2u;
                     float xv0 = x0.d[k0], xv1 = x0.d[k0 + 1u];
                     bg0 += wg0 * xv0 + wg1 * xv1; bu0 += wu0 * xv0 + wu1 * xv1;

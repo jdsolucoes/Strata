@@ -83,8 +83,8 @@ void main() {
                         uint byte1 = uint(p1.d[pbase + j]);
                         uint k0 = kbase + j * 2u;
                         float hv0 = h0.d[k0], hv1 = h0.d[k0 + 1u];
-                        b0 += kE2M1[byte0 & 15u] * hv0 + kE2M1[byte0 >> 4u] * hv1;
-                        b1 += kE2M1[byte1 & 15u] * hv0 + kE2M1[byte1 >> 4u] * hv1;
+                        b0 += e2m1_to_f32(byte0 & 15u) * hv0 + e2m1_to_f32(byte0 >> 4u) * hv1;
+                        b1 += e2m1_to_f32(byte1 & 15u) * hv0 + e2m1_to_f32(byte1 >> 4u) * hv1;
                     }
                     a0 += b0 * sc0; a1 += b1 * sc1;
                 }
@@ -208,8 +208,8 @@ void main() {
                 for (uint j = 0u; j < 8u; ++j) {
                     uint byte0 = uint(p0.d[pbase + j]);
                     uint byte1 = uint(p1.d[pbase + j]);
-                    float w00 = kE2M1[byte0 & 15u], w01 = kE2M1[byte0 >> 4u];
-                    float w10 = kE2M1[byte1 & 15u], w11 = kE2M1[byte1 >> 4u];
+                    float w00 = e2m1_to_f32(byte0 & 15u), w01 = e2m1_to_f32(byte0 >> 4u);
+                    float w10 = e2m1_to_f32(byte1 & 15u), w11 = e2m1_to_f32(byte1 >> 4u);
                     uint k0 = kbase + j * 2u;
                     float hv0 = h0.d[k0], hv1 = h0.d[k0 + 1u];
                     b00 += w00 * hv0 + w01 * hv1; b10 += w10 * hv0 + w11 * hv1;

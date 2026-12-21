@@ -237,10 +237,14 @@ float ue8m0_to_f32(uint e) {
     return uintBitsToFloat(e << 23u);
 }
 
-const float kE2M1[16] = float[16](
-    0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
-   -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0
-);
+float e2m1_to_f32(uint n) {
+    uint mag = n & 7u;
+    uint exp = mag >> 1u;
+    uint man = mag & 1u;
+    float v = (exp == 0u) ? (float(man) * 0.5)
+                          : uintBitsToFloat(((exp + 126u) << 23u) | (man << 22u));
+    return uintBitsToFloat(floatBitsToUint(v) ^ ((n & 8u) << 28u));
+}
 
 // Exact SITU(g, u, beta=4.0, lb=25.0)
 float situ_act(float g, float u) {
@@ -264,17 +268,28 @@ uint sk_sb_bytes(int code) {
     return 0u;
 }
 
-// Exact S1_25 4D lattice codebook matching sk_codecs.cpp
-const int kS125Codebook[128] = int[128](
-    -1,-1,-1,-1, -1,-1,-1, 1, -1,-1, 1,-1, -1,-1, 1, 1,
-    -1, 1,-1,-1, -1, 1,-1, 1, -1, 1, 1,-1, -1, 1, 1, 1,
-     1,-1,-1,-1,  1,-1,-1, 1,  1,-1, 1,-1,  1,-1, 1, 1,
-     1, 1,-1,-1,  1, 1,-1, 1,  1, 1, 1,-1,  1, 1, 1, 1,
-     2, 0, 0, 0, -2, 0, 0, 0,  0, 2, 0, 0,  0,-2, 0, 0,
-     0, 0, 2, 0,  0, 0,-2, 0,  0, 0, 0, 2,  0, 0, 0,-2,
-     0, 0, 0, 0,  2, 2, 0, 0, -2,-2, 0, 0,  0, 0, 2, 2,
-     0, 0,-2,-2,  2,-2, 0, 0,  0, 0, 2,-2,  2, 0, 2, 0
-);
+// Exact S1_25 4D lattice codebook matching sk_codecs.cpp (pure ALU, zero private array spill on RADV/ACO)
+vec4 s125_codebook(uint cidx) {
+    if (cidx < 16u) {
+        return vec4(((cidx & 8u) != 0u) ? 1.0 : -1.0,
+                    ((cidx & 4u) != 0u) ? 1.0 : -1.0,
+                    ((cidx & 2u) != 0u) ? 1.0 : -1.0,
+                    ((cidx & 1u) != 0u) ? 1.0 : -1.0);
+    }
+    if (cidx < 24u) {
+        float s = ((cidx & 1u) == 0u) ? 2.0 : -2.0;
+        uint p = (cidx - 16u) >> 1u;
+        return vec4(p == 0u ? s : 0.0, p == 1u ? s : 0.0, p == 2u ? s : 0.0, p == 3u ? s : 0.0);
+    }
+    if (cidx == 25u) return vec4( 2.0,  2.0,  0.0,  0.0);
+    if (cidx == 26u) return vec4(-2.0, -2.0,  0.0,  0.0);
+    if (cidx == 27u) return vec4( 0.0,  0.0,  2.0,  2.0);
+    if (cidx == 28u) return vec4( 0.0,  0.0, -2.0, -2.0);
+    if (cidx == 29u) return vec4( 2.0, -2.0,  0.0,  0.0);
+    if (cidx == 30u) return vec4( 0.0,  0.0,  2.0, -2.0);
+    if (cidx == 31u) return vec4( 2.0,  0.0,  2.0,  0.0);
+    return vec4(0.0);
+}
 
 // Wave-uniform 6-byte S_K header load: [u16 D, u8 sub0..3], returning D * (sub[s] / 255.0).
 // Every S_K superblock address is guaranteed 2-byte aligned (even sb_bytes and >=256B base alignment),
@@ -407,13 +422,7 @@ vec4 sk_decode4_s125(uint64_t sb_addr, uint tid) {
     uint fbyte = uint(pl.d[40u + (sub >> 1u)]);
     uint fnib = ((sub & 1u) == 0u) ? (fbyte & 15u) : (fbyte >> 4u);
     float sc = eff * (0.5 + float(fnib) * (1.0 / 15.0));
-    uint cb = cidx * 4u;
-    return vec4(
-        float(kS125Codebook[cb]),
-        float(kS125Codebook[cb + 1u]),
-        float(kS125Codebook[cb + 2u]),
-        float(kS125Codebook[cb + 3u])
-    ) * sc;
+    return s125_codebook(cidx) * sc;
 }
 
 vec4 sk_decode4(uint64_t sb_addr, int code, uint tid) {
@@ -618,7 +627,9 @@ float sk_decode_elem(uint64_t sb_addr, int code, uint j) {
         uint fbyte = uint(pl.d[40u + (sub >> 1u)]);
         uint fnib = ((sub & 1u) == 0u) ? (fbyte & 15u) : (fbyte >> 4u);
         float fine = 0.5 + float(fnib) * (1.0 / 15.0);
-        return float(kS125Codebook[cidx * 4u + lane4]) * eff * fine;
+        vec4 cv = s125_codebook(cidx);
+        float cval = (lane4 == 0u) ? cv.x : ((lane4 == 1u) ? cv.y : ((lane4 == 2u) ? cv.z : cv.w));
+        return cval * eff * fine;
     }
     return 0.0;
 }
