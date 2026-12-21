@@ -205,6 +205,53 @@ public:
         sec1.clear();
         sec1.shrink_to_fit();
 
+        // Pre-resolve all trunk tensor handles into flat per-layer tables (zero string/hash lookups per token)
+        ref_embed_ = trunk_.at("model.llm.embed.weight");
+        ref_embed_norm_ = trunk_.at("model.llm.embed_norm.weight");
+        ref_out_query_ = trunk_.at("model.llm.attn_res.output_query");
+        ref_out_norm_ = trunk_.at("model.llm.norm.weight");
+        ref_unembed_ = trunk_.at("model.llm.unembed.weight");
+        layer_refs_.assign(c_.n_phys, LayerRefs{});
+        for (int il = 0; il < c_.n_phys; ++il) {
+            const std::string p = "model.llm.layers." + std::to_string(il);
+            auto& lr = layer_refs_[il];
+            if (il > 0) lr.attn_res_q_bda = trunk_.at("model.llm.attn_res.attn_queries." + std::to_string(il - 1)).bda;
+            lr.mlp_res_q_bda = trunk_.at("model.llm.attn_res.mlp_queries." + std::to_string(il)).bda;
+            if (c_.is_swa[il]) {
+                lr.attn_norm_bda = trunk_.at(p + ".attn_norm.weight").bda;
+            } else {
+                lr.q_in_norm_bda = trunk_.at(p + ".q_input_norm.weight").bda;
+                lr.k_in_norm_bda = trunk_.at(p + ".k_input_norm.weight").bda;
+                lr.v_in_norm_bda = trunk_.at(p + ".v_input_norm.weight").bda;
+                lr.w_k_dyn = trunk_.at(p + ".attn.k_sconv.weight_proj");
+                lr.w_v_dyn = trunk_.at(p + ".attn.v_sconv.weight_proj");
+            }
+            lr.wq = trunk_.at(p + ".attn.wq_du.weight");
+            lr.wk = trunk_.at(p + ".attn.wk_dv.weight");
+            lr.wv = trunk_.at(p + ".attn.wv_dv.weight");
+            lr.wr = trunk_.at(p + ".attn.wr_du.weight");
+            lr.w_sink = trunk_.at(p + ".attn.attn_sink_proj.weight");
+            lr.w_gate_a = trunk_.at(p + ".attn.gate_attn.weight");
+            lr.q_l2_scale_bda = trunk_.at(p + ".attn.q_l2_clip.scale").bda;
+            lr.r_l2_scale_bda = trunk_.at(p + ".attn.rel_l2_clip.scale").bda;
+            lr.rel_proj_bda = trunk_.at(p + ".attn.rel_logits_proj.proj").bda;
+            lr.wo = trunk_.at(p + ".attn.wo_ud.weight");
+            lr.attn_sconv_bda = trunk_.at(p + ".attn_sconv.weight").bda;
+            lr.mlp_norm_bda = trunk_.at(p + ".mlp_norm.weight").bda;
+            lr.w_router = trunk_.at(p + ".mlp.gate.weight");
+            lr.router_bias_bda = trunk_.at(p + ".mlp.gate.bias").bda;
+            lr.mlp_sconv_bda = trunk_.at(p + ".mlp_sconv.weight").bda;
+            if (il >= c_.core_start && il < c_.core_end) {
+                const char* cnames[4] = {"attn", "k", "v", "mlp"};
+                for (int j = 0; j < 4; ++j) {
+                    const std::string cp = p + ".controllers." + cnames[j];
+                    lr.ctrl[j].down = trunk_.at(cp + ".down_weight");
+                    lr.ctrl[j].gain = trunk_.at(cp + ".gain_weight");
+                    lr.ctrl[j].forget = trunk_.at(cp + ".forget_weight");
+                }
+            }
+        }
+
         // 2. Fit max_ctx_ to free VRAM (leaving room for scratch + headroom), then allocate KV, ShortConv, and scratch
         fit_ctx_to_vram();
         if (!alloc_kv_and_state(err)) return false;
@@ -776,15 +823,36 @@ private:
         ctx_.dispatch(pipes_.add_vec, (n + 255u) / 256u, 1, 1, &pc, sizeof(pc));
     }
 
-    void cmd_loop_ctrl(uint64_t cur_bda, uint64_t msg_bda, const std::string& cp, int M) {
+    struct CtrlRefs {
+        VkTensorRef down{}, gain{}, forget{};
+    };
+    struct LayerRefs {
+        uint64_t attn_res_q_bda = 0;
+        uint64_t mlp_res_q_bda = 0;
+        uint64_t attn_norm_bda = 0;
+        uint64_t q_in_norm_bda = 0;
+        uint64_t k_in_norm_bda = 0;
+        uint64_t v_in_norm_bda = 0;
+        VkTensorRef wq{}, wk{}, wv{}, wr{}, w_sink{}, w_gate_a{}, w_k_dyn{}, w_v_dyn{}, wo{}, w_router{};
+        uint64_t q_l2_scale_bda = 0;
+        uint64_t r_l2_scale_bda = 0;
+        uint64_t rel_proj_bda = 0;
+        uint64_t attn_sconv_bda = 0;
+        uint64_t mlp_norm_bda = 0;
+        uint64_t router_bias_bda = 0;
+        uint64_t mlp_sconv_bda = 0;
+        CtrlRefs ctrl[4]{};
+    };
+
+    void cmd_loop_ctrl(uint64_t cur_bda, uint64_t msg_bda, const CtrlRefs& cr, int M) {
         const int D = c_.hidden;
         PcLoopCtrl pc0{cur_bda, msg_bda, 0, 0, b_ctrl_cat_.bda, 0, D, c_.rms_eps};
         ctx_.dispatch(pipes_.loop_ctrl, static_cast<uint32_t>(M), 1, 1, &pc0, sizeof(pc0));
         ctx_.barrier();
-        cmd_linear(b_ctrl_cat_.bda, trunk_.at(cp + ".down_weight"), b_ctrl_gate_.bda, M);
+        cmd_linear(b_ctrl_cat_.bda, cr.down, b_ctrl_gate_.bda, M);
         ctx_.barrier();
-        cmd_linear(b_ctrl_gate_.bda, trunk_.at(cp + ".gain_weight"), b_ctrl_g_.bda, M);
-        cmd_linear(b_ctrl_gate_.bda, trunk_.at(cp + ".forget_weight"), b_ctrl_f_.bda, M);
+        cmd_linear(b_ctrl_gate_.bda, cr.gain, b_ctrl_g_.bda, M);
+        cmd_linear(b_ctrl_gate_.bda, cr.forget, b_ctrl_f_.bda, M);
         ctx_.barrier();
         PcLoopCtrl pc1{cur_bda, msg_bda, b_ctrl_g_.bda, b_ctrl_f_.bda, cur_bda, 1, D, c_.rms_eps};
         ctx_.dispatch(pipes_.loop_ctrl, static_cast<uint32_t>(M), 1, 1, &pc1, sizeof(pc1));
@@ -802,27 +870,49 @@ private:
         const int kv_dim = c_.n_kv * c_.head_dim;
         const int block_stride = max_batch_ * D;
 
-        // Build per-slot causal token groups for ShortConv4
-        std::unordered_map<int, std::vector<int>> by_slot;
-        for (int b = 0; b < B; ++b) by_slot[batch.slot_ids[b]].push_back(b);
+        // Build per-slot causal token groups for ShortConv4 (zero heap alloc fast path for B == 1 decode)
+        int32_t gs_one = 0, go_one = 0, gc_one = 1, gt_one = 0;
         std::vector<int32_t> grp_slot, grp_off, grp_cnt, grp_toks;
-        for (auto& kv : by_slot) {
-            auto& tv = kv.second;
-            std::sort(tv.begin(), tv.end(), [&](int a, int b) { return batch.pos[a] < batch.pos[b]; });
-            grp_slot.push_back(kv.first);
-            grp_off.push_back(static_cast<int32_t>(grp_toks.size()));
-            grp_cnt.push_back(static_cast<int32_t>(tv.size()));
-            for (int t : tv) grp_toks.push_back(t);
+        const int32_t* p_gs = &gs_one;
+        const int32_t* p_go = &go_one;
+        const int32_t* p_gc = &gc_one;
+        const int32_t* p_gt = &gt_one;
+        int n_groups = 1;
+        if (B == 1) {
+            gs_one = batch.slot_ids[0];
+        } else {
+            std::unordered_map<int, std::vector<int>> by_slot;
+            for (int b = 0; b < B; ++b) by_slot[batch.slot_ids[b]].push_back(b);
+            for (auto& kv : by_slot) {
+                auto& tv = kv.second;
+                std::sort(tv.begin(), tv.end(), [&](int a, int b) { return batch.pos[a] < batch.pos[b]; });
+                grp_slot.push_back(kv.first);
+                grp_off.push_back(static_cast<int32_t>(grp_toks.size()));
+                grp_cnt.push_back(static_cast<int32_t>(tv.size()));
+                for (int t : tv) grp_toks.push_back(t);
+            }
+            n_groups = static_cast<int>(grp_slot.size());
+            p_gs = grp_slot.data();
+            p_go = grp_off.data();
+            p_gc = grp_cnt.data();
+            p_gt = grp_toks.data();
         }
-        const int n_groups = static_cast<int>(grp_slot.size());
 
         // Precompute want_logits indices & unembed tile policy so single-tile unembed can fuse into the forward submit.
+        int32_t want_one = 0;
         std::vector<int32_t> want_idx;
+        const int32_t* p_want = &want_one;
+        int n_want = 0;
         if (logits_out != nullptr) {
-            want_idx.reserve(static_cast<size_t>(B));
-            for (int b = 0; b < B; ++b) if (batch.want_logits[b]) want_idx.push_back(b);
+            if (B == 1) {
+                if (batch.want_logits[0]) { want_one = 0; n_want = 1; }
+            } else {
+                want_idx.reserve(static_cast<size_t>(B));
+                for (int b = 0; b < B; ++b) if (batch.want_logits[b]) want_idx.push_back(b);
+                n_want = static_cast<int>(want_idx.size());
+                p_want = want_idx.data();
+            }
         }
-        const int n_want = static_cast<int>(want_idx.size());
         const int V = c_.vocab_unpadded;
         int tile_rows = V;
         if (ctx_.dev_props.vendorID == 0x1002u || ctx_.vram_total_bytes <= (6ULL << 30)) {
@@ -837,17 +927,17 @@ private:
             !ctx_.upload(b_img_idx_, batch.img_embed_idx.data(), B * 4, err) ||
             !ctx_.upload(b_slot_ids_, batch.slot_ids.data(), B * 4, err) ||
             !ctx_.upload(b_pos_, batch.pos.data(), B * 4, err) ||
-            !ctx_.upload(b_grp_slot_, grp_slot.data(), n_groups * 4, err) ||
-            !ctx_.upload(b_grp_off_, grp_off.data(), n_groups * 4, err) ||
-            !ctx_.upload(b_grp_cnt_, grp_cnt.data(), n_groups * 4, err) ||
-            !ctx_.upload(b_grp_toks_, grp_toks.data(), B * 4, err)) return false;
+            !ctx_.upload(b_grp_slot_, p_gs, n_groups * 4, err) ||
+            !ctx_.upload(b_grp_off_, p_go, n_groups * 4, err) ||
+            !ctx_.upload(b_grp_cnt_, p_gc, n_groups * 4, err) ||
+            !ctx_.upload(b_grp_toks_, p_gt, B * 4, err)) return false;
 
         const bool trace = (std::getenv("STRATA_VK_TRACE") && std::getenv("STRATA_VK_TRACE")[0] == '1');
         const size_t fused_logits_b = static_cast<size_t>(n_want) * static_cast<size_t>(V) * 4u;
         const bool fuse_unembed = (logits_out != nullptr) && (n_want > 0) && (n_want <= logits_chunk_) &&
                                   (tile_rows >= V) && !trace && (fused_logits_b <= ctx_.staging.bytes);
         if (fuse_unembed) {
-            if (!ctx_.upload(b_want_idx_, want_idx.data(), n_want * 4, err)) return false;
+            if (!ctx_.upload(b_want_idx_, p_want, n_want * 4, err)) return false;
         }
 
         int max_img_idx = -1;
@@ -874,11 +964,9 @@ private:
         // 1. Embeddings
         if (!ctx_.begin_cmd(err)) return false;
         {
-            const auto& emb = trunk_.at("model.llm.embed.weight");
-            const auto& enw = trunk_.at("model.llm.embed_norm.weight");
             const uint64_t img_bda = (max_img_idx >= 0 && batch.img_embeds != nullptr) ? b_img_emb_.bda : 0ul;
-            PcEmbed pce{emb.bda, enw.bda, b_tok_ids_.bda, b_img_idx_.bda, img_bda, b_cur_.bda,
-                        emb.fmt, D, emb.rows, c_.rms_eps};
+            PcEmbed pce{ref_embed_.bda, ref_embed_norm_.bda, b_tok_ids_.bda, b_img_idx_.bda, img_bda, b_cur_.bda,
+                        ref_embed_.fmt, D, ref_embed_.rows, c_.rms_eps};
             ctx_.dispatch(pipes_.embed, static_cast<uint32_t>(B), 1, 1, &pce, sizeof(pce));
             ctx_.barrier();
         }
@@ -905,7 +993,7 @@ private:
 
         auto run_visit = [&](int ip, bool has_msgs) -> bool {
             if (!maybe_tap(visit, b_cur_)) return false;
-            const std::string p = "model.llm.layers." + std::to_string(ip);
+            const auto& lr = layer_refs_[ip];
             const bool is_swa = c_.is_swa[ip] != 0;
             const int kv_slot = c_.visit_kv_slot[visit];
             const size_t bd_bytes = static_cast<size_t>(B) * D * 4;
@@ -916,19 +1004,17 @@ private:
 
             // k1: AttnRes depth mix -> in0, in1, in2
             if (ip > 0) {
-                const auto& q_res = trunk_.at("model.llm.attn_res.attn_queries." + std::to_string(ip - 1));
                 if (is_swa) {
-                    PcAttnResMix pcm{b_blocks_.bda, b_cur_.bda, q_res.bda, b_in0_.bda, n_blocks, 0, block_stride, B * D, D, 1, D, c_.rms_eps};
+                    PcAttnResMix pcm{b_blocks_.bda, b_cur_.bda, lr.attn_res_q_bda, b_in0_.bda, n_blocks, 0, block_stride, B * D, D, 1, D, c_.rms_eps};
                     ctx_.dispatch(pipes_.attn_res_mix, static_cast<uint32_t>(B), 1, 1, &pcm, sizeof(pcm));
                     ctx_.barrier();
                     ctx_.copy_buf(b_in0_.buf, 0, b_in1_.buf, 0, bd_bytes);
                     ctx_.copy_buf(b_in0_.buf, 0, b_in2_.buf, 0, bd_bytes);
                     ctx_.barrier();
                 } else {
-                    // Use b_msgs_? No, b_msgs_ holds cross-pass messages! Mix each query into in0/in1/in2 directly
                     for (int qi = 0; qi < 3; ++qi) {
                         uint64_t dst = (qi == 0) ? b_in0_.bda : (qi == 1 ? b_in1_.bda : b_in2_.bda);
-                        PcAttnResMix pcm{b_blocks_.bda, b_cur_.bda, q_res.bda + static_cast<uint64_t>(qi) * D * 4, dst,
+                        PcAttnResMix pcm{b_blocks_.bda, b_cur_.bda, lr.attn_res_q_bda + static_cast<uint64_t>(qi) * D * 4, dst,
                                          n_blocks, 0, block_stride, B * D, D, 1, D, c_.rms_eps};
                         ctx_.dispatch(pipes_.attn_res_mix, static_cast<uint32_t>(B), 1, 1, &pcm, sizeof(pcm));
                     }
@@ -943,20 +1029,18 @@ private:
 
             // Optional Rank-64 loop controllers for attn, k, v
             if (has_msgs) {
-                const char* cnames[3] = {"attn", "k", "v"};
                 uint64_t ins[3] = {b_in0_.bda, b_in1_.bda, b_in2_.bda};
                 for (int j = 0; j < 3; ++j) {
-                    cmd_loop_ctrl(ins[j], b_msgs_.bda + static_cast<uint64_t>(j) * B * D * 4, p + ".controllers." + cnames[j], B);
+                    cmd_loop_ctrl(ins[j], b_msgs_.bda + static_cast<uint64_t>(j) * B * D * 4, lr.ctrl[j], B);
                 }
             }
 
             // Input RMSNorms
             if (is_swa) {
-                uint64_t an = trunk_.at(p + ".attn_norm.weight").bda;
-                cmd_rms(b_in0_.bda, an, b_in0_.bda, B, D);
+                cmd_rms(b_in0_.bda, lr.attn_norm_bda, b_in0_.bda, B, D);
                 if (has_msgs) {
-                    cmd_rms(b_in1_.bda, an, b_in1_.bda, B, D);
-                    cmd_rms(b_in2_.bda, an, b_in2_.bda, B, D);
+                    cmd_rms(b_in1_.bda, lr.attn_norm_bda, b_in1_.bda, B, D);
+                    cmd_rms(b_in2_.bda, lr.attn_norm_bda, b_in2_.bda, B, D);
                     ctx_.barrier();
                 } else {
                     ctx_.barrier();
@@ -965,22 +1049,22 @@ private:
                     ctx_.barrier();
                 }
             } else {
-                cmd_rms(b_in0_.bda, trunk_.at(p + ".q_input_norm.weight").bda, b_in0_.bda, B, D);
-                cmd_rms(b_in1_.bda, trunk_.at(p + ".k_input_norm.weight").bda, b_in1_.bda, B, D);
-                cmd_rms(b_in2_.bda, trunk_.at(p + ".v_input_norm.weight").bda, b_in2_.bda, B, D);
+                cmd_rms(b_in0_.bda, lr.q_in_norm_bda, b_in0_.bda, B, D);
+                cmd_rms(b_in1_.bda, lr.k_in_norm_bda, b_in1_.bda, B, D);
+                cmd_rms(b_in2_.bda, lr.v_in_norm_bda, b_in2_.bda, B, D);
                 ctx_.barrier();
             }
 
             // Q, K, V, R, Sink, Gate projections
-            cmd_linear(b_in0_.bda, trunk_.at(p + ".attn.wq_du.weight"), b_q_.bda, B);
-            cmd_linear(b_in1_.bda, trunk_.at(p + ".attn.wk_dv.weight"), b_k_raw_.bda, B);
-            cmd_linear(b_in2_.bda, trunk_.at(p + ".attn.wv_dv.weight"), b_v_raw_.bda, B);
-            cmd_linear(b_in0_.bda, trunk_.at(p + ".attn.wr_du.weight"), b_r_raw_.bda, B);
-            cmd_linear(b_in0_.bda, trunk_.at(p + ".attn.attn_sink_proj.weight"), b_sinks_.bda, B);
-            cmd_linear(b_in0_.bda, trunk_.at(p + ".attn.gate_attn.weight"), b_gate_a_.bda, B);
+            cmd_linear(b_in0_.bda, lr.wq, b_q_.bda, B);
+            cmd_linear(b_in1_.bda, lr.wk, b_k_raw_.bda, B);
+            cmd_linear(b_in2_.bda, lr.wv, b_v_raw_.bda, B);
+            cmd_linear(b_in0_.bda, lr.wr, b_r_raw_.bda, B);
+            cmd_linear(b_in0_.bda, lr.w_sink, b_sinks_.bda, B);
+            cmd_linear(b_in0_.bda, lr.w_gate_a, b_gate_a_.bda, B);
             if (!is_swa) {
-                cmd_linear(b_in1_.bda, trunk_.at(p + ".attn.k_sconv.weight_proj"), b_k_dyn_.bda, B);
-                cmd_linear(b_in2_.bda, trunk_.at(p + ".attn.v_sconv.weight_proj"), b_v_dyn_.bda, B);
+                cmd_linear(b_in1_.bda, lr.w_k_dyn, b_k_dyn_.bda, B);
+                cmd_linear(b_in2_.bda, lr.w_v_dyn, b_v_dyn_.bda, B);
             }
             ctx_.barrier();
 
@@ -1006,14 +1090,14 @@ private:
                 const int nhkv = (c_.n_head << 16) | c_.n_kv;
 
                 PcQkvrKvStore pcqkv{b_q_.bda, b_r_raw_.bda, b_k_conv_.bda, b_v_conv_.bda,
-                                    trunk_.at(p + ".attn.q_l2_clip.scale").bda, trunk_.at(p + ".attn.rel_l2_clip.scale").bda,
+                                    lr.q_l2_scale_bda, lr.r_l2_scale_bda,
                                     b_slot_ids_.bda, b_pos_.bda, k_bda, v_bda, ks_bda, vs_bda,
                                     flags, kv_stride, nhkv, c_.log_scale_alpha,
                                     static_cast<float>(c_.log_scale_floor), c_.qk_l2_clip, c_.rel_l2_clip, c_.rms_eps};
                 ctx_.dispatch(pipes_.qkvr_kv_store, static_cast<uint32_t>(B), 1, 1, &pcqkv, sizeof(pcqkv));
                 ctx_.barrier();
 
-                PcRelposGqa pcgqa{b_q_.bda, b_r_raw_.bda, trunk_.at(p + ".attn.rel_logits_proj.proj").bda,
+                PcRelposGqa pcgqa{b_q_.bda, b_r_raw_.bda, lr.rel_proj_bda,
                                   b_sinks_.bda, b_gate_a_.bda, b_slot_ids_.bda, b_pos_.bda,
                                   k_bda, v_bda, ks_bda, vs_bda, b_attn_out_.bda,
                                   (is_swa ? 1 : 0) | (kv_fp8_ ? 2 : 0), kv_stride, (c_.swa_win << 16) | c_.rel_extent, nhkv};
@@ -1022,10 +1106,10 @@ private:
             }
 
             // O-proj + post-attention ShortConv4
-            cmd_linear(b_attn_out_.bda, trunk_.at(p + ".attn.wo_ud.weight"), b_o_proj_.bda, B);
+            cmd_linear(b_attn_out_.bda, lr.wo, b_o_proj_.bda, B);
             ctx_.barrier();
             {
-                PcSconv4 pca{b_o_proj_.bda, trunk_.at(p + ".attn_sconv.weight").bda, 0ul, sconv_a_.bda, b_a_sconv_.bda,
+                PcSconv4 pca{b_o_proj_.bda, lr.attn_sconv_bda, 0ul, sconv_a_.bda, b_a_sconv_.bda,
                              b_grp_slot_.bda, b_grp_off_.bda, b_grp_cnt_.bda, b_grp_toks_.bda, D, 0, c_.n_visits, visit};
                 ctx_.dispatch(pipes_.sconv4, static_cast<uint32_t>((D + 255) / 256), static_cast<uint32_t>(n_groups), 1, &pca, sizeof(pca));
                 ctx_.barrier();
@@ -1045,22 +1129,21 @@ private:
             // MoE sublayer: residual = cur, AttnRes mix + optional mlp loop controller + mlp_norm
             ctx_.copy_buf(b_cur_.buf, 0, b_res_.buf, 0, bd_bytes);
             {
-                const auto& mq = trunk_.at("model.llm.attn_res.mlp_queries." + std::to_string(ip));
-                PcAttnResMix pcm{b_blocks_.bda, b_cur_.bda, mq.bda, b_mlp_in_.bda, n_blocks, 0, block_stride, B * D, D, 1, D, c_.rms_eps};
+                PcAttnResMix pcm{b_blocks_.bda, b_cur_.bda, lr.mlp_res_q_bda, b_mlp_in_.bda, n_blocks, 0, block_stride, B * D, D, 1, D, c_.rms_eps};
                 ctx_.dispatch(pipes_.attn_res_mix, static_cast<uint32_t>(B), 1, 1, &pcm, sizeof(pcm));
                 ctx_.barrier();
             }
             if (has_msgs) {
-                cmd_loop_ctrl(b_mlp_in_.bda, b_msgs_.bda + 3ul * B * D * 4, p + ".controllers.mlp", B);
+                cmd_loop_ctrl(b_mlp_in_.bda, b_msgs_.bda + 3ul * B * D * 4, lr.ctrl[3], B);
             }
-            cmd_rms(b_mlp_in_.bda, trunk_.at(p + ".mlp_norm.weight").bda, b_mlp_in_.bda, B, D);
+            cmd_rms(b_mlp_in_.bda, lr.mlp_norm_bda, b_mlp_in_.bda, B, D);
             ctx_.barrier();
 
             // Router logits + Top-8 selection
-            cmd_linear(b_mlp_in_.bda, trunk_.at(p + ".mlp.gate.weight"), b_r_logits_.bda, B);
+            cmd_linear(b_mlp_in_.bda, lr.w_router, b_r_logits_.bda, B);
             ctx_.barrier();
             {
-                PcRouterTopk8 pcr{b_r_logits_.bda, trunk_.at(p + ".mlp.gate.bias").bda, b_topk_idx_.bda, b_topk_w_.bda,
+                PcRouterTopk8 pcr{b_r_logits_.bda, lr.router_bias_bda, b_topk_idx_.bda, b_topk_w_.bda,
                                   c_.n_experts, c_.top_k, c_.route_scale};
                 ctx_.dispatch(pipes_.router_topk8, static_cast<uint32_t>(B), 1, 1, &pcr, sizeof(pcr));
                 ctx_.barrier();
@@ -1309,7 +1392,7 @@ private:
 
             // Post-MLP ShortConv4 + residual add
             {
-                PcSconv4 pcm{b_moe_out_.bda, trunk_.at(p + ".mlp_sconv.weight").bda, 0ul, sconv_m_.bda, b_m_sconv_.bda,
+                PcSconv4 pcm{b_moe_out_.bda, lr.mlp_sconv_bda, 0ul, sconv_m_.bda, b_m_sconv_.bda,
                              b_grp_slot_.bda, b_grp_off_.bda, b_grp_cnt_.bda, b_grp_toks_.bda, D, 0, c_.n_visits, visit};
                 ctx_.dispatch(pipes_.sconv4, static_cast<uint32_t>((D + 255) / 256), static_cast<uint32_t>(n_groups), 1, &pcm, sizeof(pcm));
                 ctx_.barrier();
@@ -1367,12 +1450,10 @@ private:
 
         // 3. Output AttnRes mix + output_norm
         {
-            const auto& out_q = trunk_.at("model.llm.attn_res.output_query");
-            const auto& out_nw = trunk_.at("model.llm.norm.weight");
-            PcAttnResMix pcm{b_blocks_.bda, b_cur_.bda, out_q.bda, b_h_norm_.bda, n_blocks, 0, block_stride, B * D, D, 1, D, c_.rms_eps};
+            PcAttnResMix pcm{b_blocks_.bda, b_cur_.bda, ref_out_query_.bda, b_h_norm_.bda, n_blocks, 0, block_stride, B * D, D, 1, D, c_.rms_eps};
             ctx_.dispatch(pipes_.attn_res_mix, static_cast<uint32_t>(B), 1, 1, &pcm, sizeof(pcm));
             ctx_.barrier();
-            cmd_rms(b_h_norm_.bda, out_nw.bda, b_h_norm_.bda, B, D);
+            cmd_rms(b_h_norm_.bda, ref_out_norm_.bda, b_h_norm_.bda, B, D);
             ctx_.barrier();
         }
         if (!maybe_tap(c_.n_visits, b_h_norm_)) return false;
@@ -1384,8 +1465,7 @@ private:
         // 4. Unembed + softcap + logits readback
         if (fuse_unembed) {
             // Single-submit fused path: chain unembed + softcap + staging copy onto the forward command buffer.
-            const auto& unemb = trunk_.at("model.llm.unembed.weight");
-            cmd_linear(b_h_norm_.bda, unemb, b_logits_.bda, n_want, V, b_want_idx_.bda, 0, V);
+            cmd_linear(b_h_norm_.bda, ref_unembed_, b_logits_.bda, n_want, V, b_want_idx_.bda, 0, V);
             ctx_.barrier();
             PcSoftcap pcs{b_logits_.bda, static_cast<uint32_t>(n_want * V), c_.logit_softcap, 1.0f / c_.logit_softcap};
             ctx_.dispatch(pipes_.softcap, static_cast<uint32_t>((n_want * V + 255) / 256), 1, 1, &pcs, sizeof(pcs));
@@ -1404,7 +1484,6 @@ private:
         if (!ctx_.submit_and_wait(err)) return false;
 
         if (logits_out != nullptr && n_want > 0) {
-            const auto& unemb = trunk_.at("model.llm.unembed.weight");
             const int max_w = logits_chunk_;
             for (int w0 = 0; w0 < n_want; w0 += max_w) {
                 const int nw = std::min(max_w, n_want - w0);
@@ -1414,7 +1493,7 @@ private:
                     ? std::max(1024, tile_rows / std::max(1, (nw + 3) / 4))
                     : V;
                 // Safe: previous w0 iteration completed submit_and_wait before rewriting b_want_idx_.
-                if (!ctx_.upload(b_want_idx_, want_idx.data() + w0, nw * 4, err)) return false;
+                if (!ctx_.upload(b_want_idx_, p_want + w0, nw * 4, err)) return false;
                 const size_t copy_b = static_cast<size_t>(nw) * static_cast<size_t>(V) * 4u;
                 const bool inline_copy = (copy_b <= ctx_.staging.bytes);
                 const auto tu0 = std::chrono::steady_clock::now();
@@ -1423,9 +1502,9 @@ private:
                     if (!ctx_.begin_cmd(err)) return false;
                     if (trace && r0 == 0) {
                         std::fprintf(stderr, "[vk-trace] launching unembed nw=%d V=%d tile=%d fmt=%d...\n",
-                                     nw, V, eff_tile, unemb.fmt);
+                                     nw, V, eff_tile, ref_unembed_.fmt);
                     }
-                    cmd_linear(b_h_norm_.bda, unemb, b_logits_.bda, nw, rn, b_want_idx_.bda, r0, V);
+                    cmd_linear(b_h_norm_.bda, ref_unembed_, b_logits_.bda, nw, rn, b_want_idx_.bda, r0, V);
                     if (r0 + rn >= V) {
                         ctx_.barrier();
                         PcSoftcap pcs{b_logits_.bda, static_cast<uint32_t>(nw * V), c_.logit_softcap, 1.0f / c_.logit_softcap};
@@ -1477,6 +1556,8 @@ private:
     DeviceSlabPool trunk_pool_;
     DeviceSlabPool expert_pool_;
     std::unordered_map<std::string, VkTensorRef> trunk_;
+    VkTensorRef ref_embed_{}, ref_embed_norm_{}, ref_out_query_{}, ref_out_norm_{}, ref_unembed_{};
+    std::vector<LayerRefs> layer_refs_;
     std::vector<uint64_t> msg_queries_bda_;
     std::vector<uint64_t> static_sconv_k_bda_;
     std::vector<uint64_t> static_sconv_v_bda_;

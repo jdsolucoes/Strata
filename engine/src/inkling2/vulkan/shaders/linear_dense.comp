@@ -44,44 +44,130 @@ void main() {
     F32Buf x3 = F32Buf(mm > 3 ? xbda[3] : xbda[0]);
 
     float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    bool vec4_ok = ((pc.K & 3) == 0);
 
-    if (pc.fmt == FMT_BF16) {
-        U16Buf w = U16Buf(pc.w_bda + uint64_t(n) * uint64_t(pc.K) * 2ul);
-        for (uint k = tid; k < uint(pc.K); k += 64u) {
-            float wv = bf16_to_f32(w.d[k]);
-            acc0 += wv * x0.d[k];
-            if (mm > 1) acc1 += wv * x1.d[k];
-            if (mm > 2) acc2 += wv * x2.d[k];
-            if (mm > 3) acc3 += wv * x3.d[k];
+    if (pc.fmt == FMT_Q8ROW) {
+        F32Buf sc = F32Buf(pc.w_bda);
+        uint64_t qs_bda = pc.w_bda + uint64_t(pc.W_rows_total) * 4ul + uint64_t(n) * uint64_t(pc.K);
+        float row_sc = sc.d[uint(n)];
+        if (vec4_ok) {
+            I32Buf w32 = I32Buf(qs_bda);
+            F32x4Buf x0_4 = F32x4Buf(xbda[0]);
+            F32x4Buf x1_4 = F32x4Buf(mm > 1 ? xbda[1] : xbda[0]);
+            F32x4Buf x2_4 = F32x4Buf(mm > 2 ? xbda[2] : xbda[0]);
+            F32x4Buf x3_4 = F32x4Buf(mm > 3 ? xbda[3] : xbda[0]);
+            uint k4_end = uint(pc.K) >> 2u;
+            for (uint k4 = tid; k4 < k4_end; k4 += 64u) {
+                int q = w32.d[k4];
+                vec4 wv = vec4(
+                    float(bitfieldExtract(q, 0, 8)),
+                    float(bitfieldExtract(q, 8, 8)),
+                    float(bitfieldExtract(q, 16, 8)),
+                    float(bitfieldExtract(q, 24, 8))
+                );
+                acc0 += dot(wv, x0_4.d[k4]);
+                if (mm > 1) acc1 += dot(wv, x1_4.d[k4]);
+                if (mm > 2) acc2 += dot(wv, x2_4.d[k4]);
+                if (mm > 3) acc3 += dot(wv, x3_4.d[k4]);
+            }
+            acc0 *= row_sc;
+            if (mm > 1) acc1 *= row_sc;
+            if (mm > 2) acc2 *= row_sc;
+            if (mm > 3) acc3 *= row_sc;
+        } else {
+            I8Buf qs = I8Buf(qs_bda);
+            for (uint k = tid; k < uint(pc.K); k += 64u) {
+                float wv = float(int(qs.d[k])) * row_sc;
+                acc0 += wv * x0.d[k];
+                if (mm > 1) acc1 += wv * x1.d[k];
+                if (mm > 2) acc2 += wv * x2.d[k];
+                if (mm > 3) acc3 += wv * x3.d[k];
+            }
         }
-    } else if (pc.fmt == FMT_F32) {
-        F32Buf w = F32Buf(pc.w_bda + uint64_t(n) * uint64_t(pc.K) * 4ul);
-        for (uint k = tid; k < uint(pc.K); k += 64u) {
-            float wv = w.d[k];
-            acc0 += wv * x0.d[k];
-            if (mm > 1) acc1 += wv * x1.d[k];
-            if (mm > 2) acc2 += wv * x2.d[k];
-            if (mm > 3) acc3 += wv * x3.d[k];
+    } else if (pc.fmt == FMT_BF16) {
+        uint64_t w_addr = pc.w_bda + uint64_t(n) * uint64_t(pc.K) * 2ul;
+        if (vec4_ok) {
+            U32Buf w32 = U32Buf(w_addr);
+            F32x4Buf x0_4 = F32x4Buf(xbda[0]);
+            F32x4Buf x1_4 = F32x4Buf(mm > 1 ? xbda[1] : xbda[0]);
+            F32x4Buf x2_4 = F32x4Buf(mm > 2 ? xbda[2] : xbda[0]);
+            F32x4Buf x3_4 = F32x4Buf(mm > 3 ? xbda[3] : xbda[0]);
+            uint k4_end = uint(pc.K) >> 2u;
+            for (uint k4 = tid; k4 < k4_end; k4 += 64u) {
+                uint p0 = w32.d[k4 * 2u];
+                uint p1 = w32.d[k4 * 2u + 1u];
+                vec4 wv = vec4(
+                    uintBitsToFloat((p0 & 0xFFFFu) << 16u),
+                    uintBitsToFloat(p0 & 0xFFFF0000u),
+                    uintBitsToFloat((p1 & 0xFFFFu) << 16u),
+                    uintBitsToFloat(p1 & 0xFFFF0000u)
+                );
+                acc0 += dot(wv, x0_4.d[k4]);
+                if (mm > 1) acc1 += dot(wv, x1_4.d[k4]);
+                if (mm > 2) acc2 += dot(wv, x2_4.d[k4]);
+                if (mm > 3) acc3 += dot(wv, x3_4.d[k4]);
+            }
+        } else {
+            U16Buf w = U16Buf(w_addr);
+            for (uint k = tid; k < uint(pc.K); k += 64u) {
+                float wv = bf16_to_f32(w.d[k]);
+                acc0 += wv * x0.d[k];
+                if (mm > 1) acc1 += wv * x1.d[k];
+                if (mm > 2) acc2 += wv * x2.d[k];
+                if (mm > 3) acc3 += wv * x3.d[k];
+            }
         }
     } else if (pc.fmt == FMT_F16) {
-        U16Buf w = U16Buf(pc.w_bda + uint64_t(n) * uint64_t(pc.K) * 2ul);
-        for (uint k = tid; k < uint(pc.K); k += 64u) {
-            float wv = fp16_to_f32(w.d[k]);
-            acc0 += wv * x0.d[k];
-            if (mm > 1) acc1 += wv * x1.d[k];
-            if (mm > 2) acc2 += wv * x2.d[k];
-            if (mm > 3) acc3 += wv * x3.d[k];
+        uint64_t w_addr = pc.w_bda + uint64_t(n) * uint64_t(pc.K) * 2ul;
+        if (vec4_ok) {
+            U32Buf w32 = U32Buf(w_addr);
+            F32x4Buf x0_4 = F32x4Buf(xbda[0]);
+            F32x4Buf x1_4 = F32x4Buf(mm > 1 ? xbda[1] : xbda[0]);
+            F32x4Buf x2_4 = F32x4Buf(mm > 2 ? xbda[2] : xbda[0]);
+            F32x4Buf x3_4 = F32x4Buf(mm > 3 ? xbda[3] : xbda[0]);
+            uint k4_end = uint(pc.K) >> 2u;
+            for (uint k4 = tid; k4 < k4_end; k4 += 64u) {
+                vec4 wv = vec4(unpackHalf2x16(w32.d[k4 * 2u]), unpackHalf2x16(w32.d[k4 * 2u + 1u]));
+                acc0 += dot(wv, x0_4.d[k4]);
+                if (mm > 1) acc1 += dot(wv, x1_4.d[k4]);
+                if (mm > 2) acc2 += dot(wv, x2_4.d[k4]);
+                if (mm > 3) acc3 += dot(wv, x3_4.d[k4]);
+            }
+        } else {
+            U16Buf w = U16Buf(w_addr);
+            for (uint k = tid; k < uint(pc.K); k += 64u) {
+                float wv = fp16_to_f32(w.d[k]);
+                acc0 += wv * x0.d[k];
+                if (mm > 1) acc1 += wv * x1.d[k];
+                if (mm > 2) acc2 += wv * x2.d[k];
+                if (mm > 3) acc3 += wv * x3.d[k];
+            }
         }
-    } else if (pc.fmt == FMT_Q8ROW) {
-        F32Buf sc = F32Buf(pc.w_bda);
-        I8Buf qs = I8Buf(pc.w_bda + uint64_t(pc.W_rows_total) * 4ul + uint64_t(n) * uint64_t(pc.K));
-        float row_sc = sc.d[uint(n)];
-        for (uint k = tid; k < uint(pc.K); k += 64u) {
-            float wv = float(int(qs.d[k])) * row_sc;
-            acc0 += wv * x0.d[k];
-            if (mm > 1) acc1 += wv * x1.d[k];
-            if (mm > 2) acc2 += wv * x2.d[k];
-            if (mm > 3) acc3 += wv * x3.d[k];
+    } else if (pc.fmt == FMT_F32) {
+        uint64_t w_addr = pc.w_bda + uint64_t(n) * uint64_t(pc.K) * 4ul;
+        if (vec4_ok) {
+            F32x4Buf w4 = F32x4Buf(w_addr);
+            F32x4Buf x0_4 = F32x4Buf(xbda[0]);
+            F32x4Buf x1_4 = F32x4Buf(mm > 1 ? xbda[1] : xbda[0]);
+            F32x4Buf x2_4 = F32x4Buf(mm > 2 ? xbda[2] : xbda[0]);
+            F32x4Buf x3_4 = F32x4Buf(mm > 3 ? xbda[3] : xbda[0]);
+            uint k4_end = uint(pc.K) >> 2u;
+            for (uint k4 = tid; k4 < k4_end; k4 += 64u) {
+                vec4 wv = w4.d[k4];
+                acc0 += dot(wv, x0_4.d[k4]);
+                if (mm > 1) acc1 += dot(wv, x1_4.d[k4]);
+                if (mm > 2) acc2 += dot(wv, x2_4.d[k4]);
+                if (mm > 3) acc3 += dot(wv, x3_4.d[k4]);
+            }
+        } else {
+            F32Buf w = F32Buf(w_addr);
+            for (uint k = tid; k < uint(pc.K); k += 64u) {
+                float wv = w.d[k];
+                acc0 += wv * x0.d[k];
+                if (mm > 1) acc1 += wv * x1.d[k];
+                if (mm > 2) acc2 += wv * x2.d[k];
+                if (mm > 3) acc3 += wv * x3.d[k];
+            }
         }
     }
 

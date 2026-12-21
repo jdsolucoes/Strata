@@ -1,9 +1,9 @@
 // relpos_gqa.comp - 24:8 GQA Online-Softmax Attention with learned RelPos bias + per-query sink + sigmoid gate
-// Grid: (n_head, B, 1), local_size_x = 128.
+// Grid: (n_head, B, 1), local_size_x = 32 (4 elements per lane -> HD=128; single-subgroup zero-barrier QK dot on wave32/wave64).
 #version 460
 #include "common.glsl"
 
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant, scalar) uniform PC {
     uint64_t q_bda;
@@ -49,7 +49,7 @@ void main() {
     for (int rc = 0; rc < D_REL; ++rc) rvec[rc] = r_buf.d[uint(rc)];
 
     int max_d = min(pos, rel_extent - 1);
-    for (int d = int(j); d <= max_d; d += 128) {
+    for (int d = int(j); d <= max_d; d += 32) {
         float s = 0.0;
         for (int rc = 0; rc < D_REL; ++rc) {
             F32Buf rp = F32Buf(pc.rel_proj_bda + uint64_t(rc) * uint64_t(rel_extent) * 4ul);
@@ -61,12 +61,12 @@ void main() {
     barrier();
 
     uint64_t qh_off = (uint64_t(b) * uint64_t(n_head) + uint64_t(h)) * uint64_t(HD) * 4ul;
-    float qj = F32Buf(pc.q_bda + qh_off).d[j];
+    vec4 qv = F32x4Buf(pc.q_bda + qh_off).d[j];
     float attn_scale = inversesqrt(float(HD));
 
     float h_max = F32Buf(pc.sinks_bda + (uint64_t(b) * uint64_t(n_head) + uint64_t(h)) * 4ul).d[0u];
     float h_sum = 1.0;
-    float o_acc = 0.0;
+    vec4 o_acc = vec4(0.0);
 
     int kvh = h / (n_head / n_kv);
     int kv_dim = n_kv * HD;
@@ -77,21 +77,23 @@ void main() {
             int rpos = is_swa ? (kp % pc.kv_stride) : kp;
             uint64_t koff = ((uint64_t(slot) * uint64_t(pc.kv_stride) + uint64_t(rpos)) * uint64_t(kv_dim)
                           + uint64_t(kvh * HD)) * 2ul;
-            float kj = fp16_to_f32(U16Buf(pc.kv_k_bda + koff).d[j]);
-            float dot_qk = wg_sum(qj * kj);
+            U32Buf kb = U32Buf(pc.kv_k_bda + koff);
+            vec4 kv = vec4(unpackHalf2x16(kb.d[2u * j]), unpackHalf2x16(kb.d[2u * j + 1u]));
+            float dot_qk = wg_sum(dot(qv, kv));
             int dist = min(pos - kp, rel_extent);
             float sc = dot_qk * attn_scale + s_rel[dist];
-            float vj = fp16_to_f32(U16Buf(pc.kv_v_bda + koff).d[j]);
+            U32Buf vb = U32Buf(pc.kv_v_bda + koff);
+            vec4 vv = vec4(unpackHalf2x16(vb.d[2u * j]), unpackHalf2x16(vb.d[2u * j + 1u]));
 
             if (sc > h_max) {
                 float exp_old = exp(h_max - sc);
                 h_sum = h_sum * exp_old + 1.0;
-                o_acc = o_acc * exp_old + vj;
+                o_acc = o_acc * exp_old + vv;
                 h_max = sc;
             } else {
                 float w = exp(sc - h_max);
                 h_sum += w;
-                o_acc += w * vj;
+                o_acc += w * vv;
             }
         }
     } else {
@@ -99,28 +101,40 @@ void main() {
             int rpos = is_swa ? (kp % pc.kv_stride) : kp;
             uint64_t tok_slot = uint64_t(slot) * uint64_t(pc.kv_stride) + uint64_t(rpos);
             uint64_t koff = tok_slot * uint64_t(kv_dim) + uint64_t(kvh * HD);
+            uint k4 = U32Buf(pc.kv_k_bda + koff).d[j];
+            vec4 kv = vec4(
+                e4m3_to_f32(k4 & 0xFFu),
+                e4m3_to_f32((k4 >> 8u) & 0xFFu),
+                e4m3_to_f32((k4 >> 16u) & 0xFFu),
+                e4m3_to_f32(k4 >> 24u)
+            );
             float ksc = F32Buf(pc.kv_ks_bda + tok_slot * 4ul).d[0u];
-            float kj = e4m3_to_f32(uint(U8Buf(pc.kv_k_bda + koff).d[j])) * ksc;
-            float dot_qk = wg_sum(qj * kj);
+            float dot_qk = wg_sum(dot(qv, kv)) * ksc;
             int dist = min(pos - kp, rel_extent);
             float sc = dot_qk * attn_scale + s_rel[dist];
             float vsc = F32Buf(pc.kv_vs_bda + tok_slot * 4ul).d[0u];
-            float vj = e4m3_to_f32(uint(U8Buf(pc.kv_v_bda + koff).d[j])) * vsc;
+            uint v4 = U32Buf(pc.kv_v_bda + koff).d[j];
+            vec4 vv = vec4(
+                e4m3_to_f32(v4 & 0xFFu),
+                e4m3_to_f32((v4 >> 8u) & 0xFFu),
+                e4m3_to_f32((v4 >> 16u) & 0xFFu),
+                e4m3_to_f32(v4 >> 24u)
+            ) * vsc;
 
             if (sc > h_max) {
                 float exp_old = exp(h_max - sc);
                 h_sum = h_sum * exp_old + 1.0;
-                o_acc = o_acc * exp_old + vj;
+                o_acc = o_acc * exp_old + vv;
                 h_max = sc;
             } else {
                 float w = exp(sc - h_max);
                 h_sum += w;
-                o_acc += w * vj;
+                o_acc += w * vv;
             }
         }
     }
 
-    float gv = F32Buf(pc.gate_bda + qh_off).d[j];
-    float sig = 1.0 / (1.0 + exp(-gv));
-    F32Buf(pc.out_bda + qh_off).d[j] = (o_acc / h_sum) * sig;
+    vec4 gv = F32x4Buf(pc.gate_bda + qh_off).d[j];
+    vec4 sig = 1.0 / (1.0 + exp(-gv));
+    F32x4Buf(pc.out_bda + qh_off).d[j] = (o_acc / h_sum) * sig;
 }
