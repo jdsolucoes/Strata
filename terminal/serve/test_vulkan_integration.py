@@ -95,6 +95,65 @@ class VulkanIntegrationTest(unittest.TestCase):
         self.assertEqual(args[args.index("--gpu") + 1], "0")
         self.assertNotIn("--layer-split", args)
 
+    def test_inkling_engine_args_propagates_dual_gpu_vulkan(self) -> None:
+        cfg = {
+            "backend": "vulkan",
+            "gpu": [1, 0],
+            "drafting": "off",
+            "args": ["--native", "m.strata", "--gpu", "1", "--vram-experts-gb", "8.06", "--kv", "fp8"],
+        }
+        args = inkling_kind.engine_args(cfg, exe=None, announce=False)
+        self.assertIn("--gpus", args)
+        self.assertEqual(args[args.index("--gpus") + 1], "1,0")
+        self.assertNotIn("--gpu", args)
+        self.assertNotIn("--layer-split", args)
+        self.assertNotIn("--vram-experts-gb", args)
+        self.assertEqual(server.ordered_gpus(cfg), [1, 0])
+
+    def test_setup_vulkan_parse_gpus(self) -> None:
+        import setup as strata_setup
+
+        cards = [
+            {"index": 0, "name": "AMD Radeon RX 550", "vram_gb": 4.0},
+            {"index": 1, "name": "NVIDIA GeForce RTX 3060", "vram_gb": 12.0},
+        ]
+        by_all = strata_setup.vulkan_parse_gpus("all", cards)
+        self.assertEqual([c["index"] for c in by_all], [1, 0])
+        by_explicit = strata_setup.vulkan_parse_gpus("0,1", cards)
+        self.assertEqual([c["index"] for c in by_explicit], [0, 1])
+        by_count = strata_setup.vulkan_parse_gpus("2", cards)
+        self.assertEqual([c["index"] for c in by_count], [1, 0])
+
+    def test_setup_start_dual_gpu_vulkan_skips_nvidia_check(self) -> None:
+        import json
+        import tempfile
+        import setup as strata_setup
+
+        vk_cards = [
+            {"index": 0, "name": "AMD Radeon RX 550", "vram_gb": 4.0, "driver_name": "radv"},
+            {"index": 1, "name": "NVIDIA GeForce RTX 3060", "vram_gb": 12.0, "driver_name": "NVIDIA"},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "strata-inkling-2-mini-sq-15.json"
+            cfg = {
+                "exe": "/bin/true",
+                "backend": "vulkan",
+                "arch": "inkling2_loop",
+                "gpu": [1, 0],
+                "gpu_order": "as_given",
+                "gpus_asked": True,
+                "args": ["--native", "m.strata", "--max-context", "131072", "--gpus", "1,0", "--draft", "off"],
+                "port": 8080,
+                "model_name": "inkling-2-mini-sq-15",
+            }
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            with mock.patch.object(strata_setup, "vulkan_gpus", return_value=vk_cards), \
+                 mock.patch.object(strata_setup, "check_gpus", side_effect=AssertionError("CUDA check_gpus must not run for Vulkan")), \
+                 mock.patch.object(strata_setup.subprocess, "call", return_value=0) as m_call:
+                rc = strata_setup.start(cfg_path, 8080, open_browser=False)
+            self.assertEqual(rc, 0)
+            m_call.assert_called_once()
+
     def test_inkling_kv_modes_clamps_int_kv_on_vulkan(self) -> None:
         self.assertEqual(settings.inkling_kv_modes("vulkan"), ("fp16", "fp8"))
         self.assertEqual(settings.safe_inkling_kv("k8v4", "vulkan"), ("fp8", True))

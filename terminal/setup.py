@@ -2567,11 +2567,50 @@ def engine_runs_on(g, toolkit=13) -> bool:
     return int(g["arch"]) in archs or (ptx and int(g["arch"]) > max(archs))
 
 
-def start_gpus(text):
-    """--gpus when starting an installed model: NVIDIA cards as nvidia-smi numbers them, or on a PC whose AMD cards
-    are the ones Strata can use, AMD cards as setup lists them ("all": every supported AMD card)."""
+def vulkan_parse_gpus(text, vk_cards: list[dict]) -> list[dict]:
+    """Parse --gpus for Vulkan (`1,0`, `all`, or `2`) into [primary, peer] dicts (at most 2 cards: Primary + Peer)."""
+    by_idx = {int(g["index"]): g for g in vk_cards}
+    spec = str(text or "").strip().lower()
+    if spec == "all" or (spec.isdigit() and int(spec) >= 2 and int(spec) not in by_idx):
+        ranked = sorted(vk_cards, key=lambda g: float(g.get("vram_gb") or 0.0), reverse=True)
+        want = 2 if spec == "all" else min(2, int(spec))
+        if len(ranked) < 2:
+            fail("--gpus needs at least two Vulkan GPUs", "only one Vulkan GPU was found; omit --gpus or use --gpu " + str(ranked[0]["index"]))
+        return ranked[:want]
+    parts = [p.strip() for p in spec.split(",") if p.strip()]
+    if not parts or any(not p.isdigit() for p in parts):
+        fail(f"invalid Vulkan --gpus value {text!r}", "use e.g. --gpus 1,0 or --gpus all")
+    chosen: list[dict] = []
+    seen: set[int] = set()
+    for p in parts:
+        idx = int(p)
+        if idx not in by_idx:
+            fail(f"Vulkan GPU {idx} not found", "use one of: " + ", ".join(str(g["index"]) for g in vk_cards))
+        if idx not in seen:
+            seen.add(idx)
+            chosen.append(by_idx[idx])
+    if len(chosen) > 2:
+        warn("Vulkan heterogeneous MoE uses two GPUs (Primary + Peer); using the first two: "
+             + ", ".join(str(g["index"]) for g in chosen[:2]))
+        chosen = chosen[:2]
+    return chosen
+
+
+def start_gpus(text, backend=None, have=None):
+    """--gpus when starting an installed model: NVIDIA cards as nvidia-smi numbers them, or on a PC whose AMD/Vulkan
+    cards are the ones Strata can use, those cards as setup lists them ("all": every supported card)."""
     if not text:
         return None
+    is_vk = backend == "vulkan"
+    if not is_vk and not backend and have and not WIN:
+        try:
+            is_vk = all(json.loads(c.read_text(encoding="utf-8-sig")).get("backend") == "vulkan" for c in have)
+        except Exception:                              # noqa: BLE001
+            is_vk = False
+    if is_vk and not WIN:
+        vk = vulkan_gpus()
+        if vk:
+            return [int(g["index"]) for g in vulkan_parse_gpus(text, vk)]
     found = gpus()
     if str(text).strip().lower() == "all" and not WIN and not together_ok(found):
         amd = amd_gpus()
@@ -9542,16 +9581,44 @@ def _start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open
                 ok(f"GPU: {g['name']} ({g['vram_gb']:.0f} GB, AMD)")
     elif cfg.get("backend") == "vulkan":
         vk = vulkan_gpus()
+        vk_by = {int(x["index"]): x for x in vk}
         if isinstance(gpu, list):
-            warn("multi-GPU Vulkan is not supported yet; using the first card")
-            gpu = gpu[0] if gpu else None
+            chosen_ids = [int(i) for i in gpu[:2]]
+            if len(chosen_ids) >= 2:
+                cfg["gpu"] = chosen_ids
+                cfg["gpu_order"] = "as_given"
+                cfg["gpus_asked"] = True
+                # Refresh engine args for dual-GPU Vulkan (replace stale --gpu / single-GPU expert caps with --gpus P,S)
+                cargs = list(cfg.get("args") or [])
+                out_a: list[str] = []
+                i = 0
+                while i < len(cargs):
+                    if cargs[i] in ("--gpu", "--gpus", "--vram-experts-gb", "--ram-experts-gb") and i + 1 < len(cargs):
+                        i += 2
+                    else:
+                        out_a.append(cargs[i])
+                        i += 1
+                out_a += ["--gpus", f"{chosen_ids[0]},{chosen_ids[1]}"]
+                cfg["args"] = out_a
+                write_config(cfg_path, cfg)
+                gpu = None
+            elif len(chosen_ids) == 1:
+                gpu = chosen_ids[0]
         if gpu is not None:
             cmd += ["--gpu", str(gpu)]
         found = []
         use = gpu if gpu is not None else cfg.get("gpu")
-        g = next((x for x in vk if x["index"] == use), None) if use is not None else (vk[0] if vk else None)
-        if g is not None:
-            ok(f"GPU: {g['name']} ({g['vram_gb']:.1f} GB, Vulkan/{g.get('driver_name', 'vk')})")
+        if isinstance(use, list) and len(use) >= 2:
+            parts = []
+            for idx in use[:2]:
+                g = vk_by.get(int(idx))
+                parts.append(f"{g['name']} ({g['vram_gb']:.1f} GB)" if g else f"GPU {idx}")
+            ok(f"GPUs: {parts[0]} + Peer {parts[1]} (Vulkan, --gpus {use[0]},{use[1]})")
+        else:
+            use_one = use[0] if isinstance(use, list) and use else use
+            g = vk_by.get(int(use_one)) if use_one is not None else (vk[0] if vk else None)
+            if g is not None:
+                ok(f"GPU: {g['name']} ({g['vram_gb']:.1f} GB, Vulkan/{g.get('driver_name', 'vk')})")
     else:
         found = gpus()
         global OLD_GPUS                                # Pascal / Volta: named on this start, or this model's CUDA 12 engine
@@ -9575,9 +9642,9 @@ def _start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open
         cfg = offer_together(cfg_path, cfg, yes)
     use = gpu if gpu is not None else cfg.get("gpu")
     # #364 #384: a resident low-RAM config on several GPUs; #498: a UD-Q4_K_XL config with its RAM budget (by hand)
-    if isinstance(use, list) and (split_mmap(cfg) | split_budget(cfg)):
+    if cfg.get("backend") not in ("hip", "vulkan") and isinstance(use, list) and (split_mmap(cfg) | split_budget(cfg)):
         write_config(cfg_path, cfg)
-    if cfg.get("backend") == "hip":
+    if cfg.get("backend") in ("hip", "vulkan"):
         pass
     elif isinstance(use, list):
         check_gpus(use, found, "(chosen for this model) ", yes=True, named=True)
@@ -15188,12 +15255,20 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     multi_cards = _multi_gpu_cards(multi, gpu, hip, amd) if not unified else []
     is_vk_ink = getattr(a, "backend", None) == "vulkan"
     is_cuda_ink = not hip and getattr(a, "backend", None) not in ("sycl", "vulkan") and sys.platform != "darwin"
-    ink_gpus = [] if is_vk_ink else (multi_cards[:(4 if is_cuda_ink else 2)] if len(multi_cards) >= 2 else [])
-    mgpu_flags = inkling_fit.multi_gpu_flags(ink_gpus, windows=WIN) if (is_cuda_ink and len(ink_gpus) >= 2) else (["--gpus", "2"] if len(ink_gpus) >= 2 else [])
+    ink_gpus = multi_cards[:(4 if is_cuda_ink else 2)] if len(multi_cards) >= 2 else []
+    if is_vk_ink and len(ink_gpus) >= 2:
+        mgpu_flags = ["--gpus", f"{ink_gpus[0]['index']},{ink_gpus[1]['index']}"]
+    elif is_cuda_ink and len(ink_gpus) >= 2:
+        mgpu_flags = inkling_fit.multi_gpu_flags(ink_gpus, windows=WIN)
+    elif len(ink_gpus) >= 2:
+        mgpu_flags = ["--gpus", "2"]
+    else:
+        mgpu_flags = []
     use_ink_ls = "--layer-split" in mgpu_flags
     if len(ink_gpus) >= 2:
         vram_gib = sum(effective_vram_gb(g) for g in ink_gpus)
-        mode_desc = "pipeline layer-split" if use_ink_ls else "dual-GPU expert parallelism"
+        mode_desc = ("heterogeneous Vulkan MoE offload" if is_vk_ink
+                     else ("pipeline layer-split" if use_ink_ls else "dual-GPU expert parallelism"))
         ok("GPUs: " + " + ".join(gpu_name(c) for c in ink_gpus) + f" ({mode_desc})")
         if use_ink_ls and is_cuda_ink and str(getattr(a, "drafter", None) or "").strip().lower() != "off":
             warn("Drafting does not run yet when the layers are split across several NVIDIA cards, so it decodes without it (#6741). "
@@ -15357,7 +15432,7 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     with custom_build(inkling_fit, model, a) as fit_build:
         placed = inkling_fit.place(fit_build, vram_gib, ram_gib, unified, ctx, bool(vision and vision_path is not None), parallel=par, dspark=(drafting_mode != "off"), **{**plan_extra, "backend": ink_backend, **inkling_plan_kv(a, ink_backend)})
     args = ["--native", str(model_file), "--max-context", str(ctx)]
-    if is_vk_ink:
+    if is_vk_ink and len(ink_gpus) < 2:
         args += ["--gpu", str(gpu["index"])]
     kv_asked = str(getattr(a, "kv", None) or "").strip().lower()
     if kv_asked in ("fp16", "fp8", "k8v8", "k8v4"):
@@ -16850,7 +16925,7 @@ def main() -> int:
     # starting an installed model: --gpus 0,2 (or all) saves those cards for it and starts on them (it used to start
     # on the first one alone unless given with --setup), --gpu N runs this start on one card; neither: the saved
     # choice, and asked once when the PC has cards that could share the model
-    run_gpu = start_gpus(a.gpus) or a.gpu
+    run_gpu = start_gpus(a.gpus, backend=a.backend, have=have) or a.gpu
     port = a.port or 8080                              # a new install's port (issue #32: --port for an existing one)
     if a.calibrate and (a.setup or a.check or not have):    # #2036: said, not dropped
         why = ("--setup" if a.setup else "--check" if a.check else "no model is installed yet")
@@ -16963,33 +17038,38 @@ def main() -> int:
             say(f"    GPU {g['index']}: {g['name']}, {g['vram_gb']:.1f} GB VRAM ({g.get('driver_name', 'vk')}, Vulkan {g.get('api_version', '?')}) - can be used")
         if not vk_cards:
             fail("no Vulkan GPU found", "install Vulkan drivers and vulkan-tools (vulkaninfo) and re-run")
+        chosen_vk: list[dict]
         if a.gpus:
-            warn("multi-GPU Vulkan is not supported yet; using the first requested GPU")
-            first_idx = int(str(a.gpus).split(",")[0].strip()) if str(a.gpus).split(",")[0].strip().isdigit() else vk_cards[0]["index"]
-            a.gpu = first_idx
-            a.gpus = None
-        if a.gpu is not None:
-            gpu = next((g for g in vk_cards if g["index"] == a.gpu), None)
-            if gpu is None:
+            chosen_vk = vulkan_parse_gpus(a.gpus, vk_cards)
+        elif a.gpu is not None:
+            one = next((g for g in vk_cards if g["index"] == a.gpu), None)
+            if one is None:
                 fail(f"Vulkan GPU {a.gpu} not found", "use one of: " + ", ".join(f"--gpu {g['index']}" for g in vk_cards))
+            chosen_vk = [one]
         elif len(vk_cards) == 1:
-            gpu = vk_cards[0]
+            chosen_vk = [vk_cards[0]]
         else:
-            best = max(vk_cards, key=lambda g: g.get("vram_gb", 0.0))
+            ranked = sorted(vk_cards, key=lambda g: float(g.get("vram_gb") or 0.0), reverse=True)
+            best, peer = ranked[0], ranked[1]
             if a.yes or a.check:
-                gpu = best
+                chosen_vk = [best, peer]
             else:
                 say()
-                for i, g in enumerate(vk_cards, 1):
-                    rec_tag = "   (recommended)" if g["index"] == best["index"] else ""
-                    say(f"  {i}) GPU {g['index']}: {g['name']} ({g['vram_gb']:.1f} GB VRAM){rec_tag}")
-                pick_i = int(ask("Which Vulkan GPU?", [str(i) for i in range(1, len(vk_cards) + 1)],
-                                 str(vk_cards.index(best) + 1), a.yes)) - 1
-                gpu = vk_cards[pick_i]
-        gpu = {**gpu, "count": len(vk_cards)}
-        multi = []
+                comb = float(best.get("vram_gb") or 0.0) + float(peer.get("vram_gb") or 0.0)
+                say(f"  1) Both GPUs together: GPU {best['index']} ({best['name']}, {best['vram_gb']:.1f} GB) + "
+                    f"Peer GPU {peer['index']} ({peer['name']}, {peer['vram_gb']:.1f} GB) = {comb:.1f} GB VRAM   (recommended)")
+                for i, g in enumerate(vk_cards, 2):
+                    say(f"  {i}) Single GPU {g['index']}: {g['name']} ({g['vram_gb']:.1f} GB VRAM)")
+                pick_i = int(ask("Which Vulkan GPU(s)?", [str(i) for i in range(1, len(vk_cards) + 2)], "1", a.yes))
+                chosen_vk = [best, peer] if pick_i == 1 else [vk_cards[pick_i - 2]]
+        gpu = {**chosen_vk[0], "count": len(vk_cards)}
+        multi = chosen_vk if len(chosen_vk) >= 2 else []
         a.gpu = gpu["index"]
-        ok(f"GPU: {gpu['name']}, {gpu['vram_gb']:.1f} GB VRAM (Vulkan/{gpu.get('driver_name', 'vk')}, GPU {gpu['index']})")
+        if len(chosen_vk) >= 2:
+            ok(f"GPUs: {chosen_vk[0]['name']} ({chosen_vk[0]['vram_gb']:.1f} GB) + Peer "
+               f"{chosen_vk[1]['name']} ({chosen_vk[1]['vram_gb']:.1f} GB) (Vulkan, --gpus {chosen_vk[0]['index']},{chosen_vk[1]['index']})")
+        else:
+            ok(f"GPU: {gpu['name']}, {gpu['vram_gb']:.1f} GB VRAM (Vulkan/{gpu.get('driver_name', 'vk')}, GPU {gpu['index']})")
     elif hip:                                          # AMD: compiled here; Windows: ready-made
         say("  Your AMD GPUs:" if amd else "  No AMD GPU found (" + ("Windows lists no AMD display adapter)." if WIN
                                                                    else "the amdgpu driver's KFD topology is empty)."))

@@ -275,8 +275,23 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     n_gpus = len(cards)
     is_cuda = cfg.get("backend") not in ("hip", "sycl", "metal", "cpu", "vulkan")
     mine_flags = {str(a) for a in (mine or ()) if str(a).startswith("--")}
-    if cfg.get("backend") == "vulkan" and n_gpus >= 1 and "--gpu" not in args and "--gpu" not in mine_flags:
-        args += ["--gpu", str(cards[0])]
+    if cfg.get("backend") == "vulkan":
+        if n_gpus >= 2:
+            vk_spec = ",".join(str(c) for c in cards[:2])
+            if "--gpu" in args and "--gpu" not in mine_flags:
+                args = _strip_flag(args, "--gpu")
+            if "--gpus" not in args and "--gpus" not in mine_flags:
+                args += ["--gpus", vk_spec]
+            elif "--gpus" in args and "--gpus" not in mine_flags:
+                at = args.index("--gpus")
+                if at + 1 < len(args) and "," not in str(args[at + 1]):
+                    args[at + 1] = vk_spec
+            if "--vram-experts-gb" not in mine_flags:
+                args = _strip_flag(args, "--vram-experts-gb")
+            if "--ram-experts-gb" not in mine_flags:
+                args = _strip_flag(args, "--ram-experts-gb")
+        elif n_gpus == 1 and "--gpu" not in args and "--gpu" not in mine_flags and "--gpus" not in args and "--gpus" not in mine_flags:
+            args += ["--gpu", str(cards[0])]
     if n_gpus >= 2 and cfg.get("backend") != "vulkan":
         max_g = 4 if is_cuda else 2
         local_spec = _local_gpu_ordinals(n_gpus, max_g)
