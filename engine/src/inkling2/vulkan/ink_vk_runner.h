@@ -191,6 +191,7 @@ struct InkVkPipelines {
     VkPipeline add_vec = VK_NULL_HANDLE;
     VkPipeline loop_ctrl = VK_NULL_HANDLE;
     VkPipeline linear_dense = VK_NULL_HANDLE;
+    VkPipeline linear_dense_b1 = VK_NULL_HANDLE;
     VkPipeline linear_sk = VK_NULL_HANDLE;
     VkPipeline sconv4 = VK_NULL_HANDLE;
     VkPipeline qkvr_kv_store = VK_NULL_HANDLE;
@@ -198,7 +199,9 @@ struct InkVkPipelines {
     VkPipeline router_topk8 = VK_NULL_HANDLE;
     VkPipeline moe_plan = VK_NULL_HANDLE;
     VkPipeline moe_gu_situ = VK_NULL_HANDLE;
+    VkPipeline moe_gu_situ_b1 = VK_NULL_HANDLE;
     VkPipeline moe_dn = VK_NULL_HANDLE;
+    VkPipeline moe_dn_b1 = VK_NULL_HANDLE;
     VkPipeline moe_reduce8 = VK_NULL_HANDLE;
     VkPipeline softcap = VK_NULL_HANDLE;
 
@@ -206,8 +209,9 @@ struct InkVkPipelines {
         const bool use_sg = ctx.use_subgroup_arith;
         auto mk = [&](const uint32_t* sg_code, size_t sg_bytes,
                       const uint32_t* fb_code, size_t fb_bytes,
-                      VkPipeline& out, const char* name) -> bool {
-            out = ctx.create_pipeline(use_sg ? sg_code : fb_code, use_sg ? sg_bytes : fb_bytes, err, name);
+                      VkPipeline& out, const char* name,
+                      uint32_t spec_u32 = 0, bool use_spec = false) -> bool {
+            out = ctx.create_pipeline(use_sg ? sg_code : fb_code, use_sg ? sg_bytes : fb_bytes, err, name, spec_u32, use_spec);
             return out != VK_NULL_HANDLE;
         };
         return mk(spv::kSpv_embed, spv::kSpv_embed_bytes, spv::kSpv_embed_nosg, spv::kSpv_embed_nosg_bytes, embed, "embed") &&
@@ -215,15 +219,18 @@ struct InkVkPipelines {
                mk(spv::kSpv_rms_norm, spv::kSpv_rms_norm_bytes, spv::kSpv_rms_norm_nosg, spv::kSpv_rms_norm_nosg_bytes, rms_norm, "rms_norm") &&
                mk(spv::kSpv_add_vec, spv::kSpv_add_vec_bytes, spv::kSpv_add_vec_nosg, spv::kSpv_add_vec_nosg_bytes, add_vec, "add_vec") &&
                mk(spv::kSpv_loop_ctrl, spv::kSpv_loop_ctrl_bytes, spv::kSpv_loop_ctrl_nosg, spv::kSpv_loop_ctrl_nosg_bytes, loop_ctrl, "loop_ctrl") &&
-               mk(spv::kSpv_linear_dense, spv::kSpv_linear_dense_bytes, spv::kSpv_linear_dense_nosg, spv::kSpv_linear_dense_nosg_bytes, linear_dense, "linear_dense") &&
+               mk(spv::kSpv_linear_dense, spv::kSpv_linear_dense_bytes, spv::kSpv_linear_dense_nosg, spv::kSpv_linear_dense_nosg_bytes, linear_dense, "linear_dense", 0u, true) &&
+               mk(spv::kSpv_linear_dense, spv::kSpv_linear_dense_bytes, spv::kSpv_linear_dense_nosg, spv::kSpv_linear_dense_nosg_bytes, linear_dense_b1, "linear_dense", 1u, true) &&
                mk(spv::kSpv_linear_sk, spv::kSpv_linear_sk_bytes, spv::kSpv_linear_sk_nosg, spv::kSpv_linear_sk_nosg_bytes, linear_sk, "linear_sk") &&
                mk(spv::kSpv_sconv4, spv::kSpv_sconv4_bytes, spv::kSpv_sconv4_nosg, spv::kSpv_sconv4_nosg_bytes, sconv4, "sconv4") &&
                mk(spv::kSpv_qkvr_kv_store, spv::kSpv_qkvr_kv_store_bytes, spv::kSpv_qkvr_kv_store_nosg, spv::kSpv_qkvr_kv_store_nosg_bytes, qkvr_kv_store, "qkvr_kv_store") &&
                mk(spv::kSpv_relpos_gqa, spv::kSpv_relpos_gqa_bytes, spv::kSpv_relpos_gqa_nosg, spv::kSpv_relpos_gqa_nosg_bytes, relpos_gqa, "relpos_gqa") &&
                mk(spv::kSpv_router_topk8, spv::kSpv_router_topk8_bytes, spv::kSpv_router_topk8_nosg, spv::kSpv_router_topk8_nosg_bytes, router_topk8, "router_topk8") &&
                mk(spv::kSpv_moe_plan, spv::kSpv_moe_plan_bytes, spv::kSpv_moe_plan_nosg, spv::kSpv_moe_plan_nosg_bytes, moe_plan, "moe_plan") &&
-               mk(spv::kSpv_moe_gu_situ, spv::kSpv_moe_gu_situ_bytes, spv::kSpv_moe_gu_situ_nosg, spv::kSpv_moe_gu_situ_nosg_bytes, moe_gu_situ, "moe_gu_situ") &&
-               mk(spv::kSpv_moe_dn, spv::kSpv_moe_dn_bytes, spv::kSpv_moe_dn_nosg, spv::kSpv_moe_dn_nosg_bytes, moe_dn, "moe_dn") &&
+               mk(spv::kSpv_moe_gu_situ, spv::kSpv_moe_gu_situ_bytes, spv::kSpv_moe_gu_situ_nosg, spv::kSpv_moe_gu_situ_nosg_bytes, moe_gu_situ, "moe_gu_situ", 0u, true) &&
+               mk(spv::kSpv_moe_gu_situ, spv::kSpv_moe_gu_situ_bytes, spv::kSpv_moe_gu_situ_nosg, spv::kSpv_moe_gu_situ_nosg_bytes, moe_gu_situ_b1, "moe_gu_situ", 1u, true) &&
+               mk(spv::kSpv_moe_dn, spv::kSpv_moe_dn_bytes, spv::kSpv_moe_dn_nosg, spv::kSpv_moe_dn_nosg_bytes, moe_dn, "moe_dn", 0u, true) &&
+               mk(spv::kSpv_moe_dn, spv::kSpv_moe_dn_bytes, spv::kSpv_moe_dn_nosg, spv::kSpv_moe_dn_nosg_bytes, moe_dn_b1, "moe_dn", 1u, true) &&
                mk(spv::kSpv_moe_reduce8, spv::kSpv_moe_reduce8_bytes, spv::kSpv_moe_reduce8_nosg, spv::kSpv_moe_reduce8_nosg_bytes, moe_reduce8, "moe_reduce8") &&
                mk(spv::kSpv_softcap, spv::kSpv_softcap_bytes, spv::kSpv_softcap_nosg, spv::kSpv_softcap_nosg_bytes, softcap, "softcap");
     }
@@ -390,9 +397,9 @@ inline bool run_gpu_kernel_selfcheck(VkContext& ctx, InkVkPipelines& pipes, std:
         if (ok) {
             ok = ctx.begin_cmd(err);
             PcLinearDense pcb{dx.bda, dwb.bda, dyb.bda, 0, M, N, K, ink2::F_BF16, N, 0, N};
-            ctx.dispatch(pipes.linear_dense, (N + 1) / 2, (M + 3) / 4, 1, &pcb, sizeof(pcb));
+            ctx.dispatch(pipes.linear_dense, (N + 7) / 8, (M + 3) / 4, 1, &pcb, sizeof(pcb));
             PcLinearDense pcq{dx.bda, dwq.bda, dyq.bda, 0, M, N, K, ink2::F_Q8ROW, N, 0, N};
-            ctx.dispatch(pipes.linear_dense, (N + 1) / 2, (M + 3) / 4, 1, &pcq, sizeof(pcq));
+            ctx.dispatch(pipes.linear_dense, (N + 7) / 8, (M + 3) / 4, 1, &pcq, sizeof(pcq));
             ok = ok && ctx.submit_and_wait(err);
         }
         std::vector<float> got_b(ref_bf16.size()), got_q(ref_q8.size());
@@ -604,10 +611,10 @@ inline bool run_gpu_kernel_selfcheck(VkContext& ctx, InkVkPipelines& pipes, std:
             if (ok) {
                 ok = ctx.begin_cmd(err);
                 PcMoeGuSitu pcgu{dexp.bda, dx.bda, duexp.bda, duoff.bda, ducnt.bda, dpl.bda, dmeta.bda, dh.bda, hidden, inter, top_k};
-                ctx.dispatch(pipes.moe_gu_situ, inter, 1, 1, &pcgu, sizeof(pcgu));
+                ctx.dispatch(pipes.moe_gu_situ, (inter + 3) / 4, 1, 1, &pcgu, sizeof(pcgu));
                 ctx.barrier();
                 PcMoeDn pcdn{dexp.bda, dw.bda, duexp.bda, duoff.bda, ducnt.bda, dpl.bda, dmeta.bda, dh.bda, dyp.bda, hidden, inter};
-                ctx.dispatch(pipes.moe_dn, hidden / 2, 1, 1, &pcdn, sizeof(pcdn));
+                ctx.dispatch(pipes.moe_dn, (hidden / 2 + 3) / 4, 1, 1, &pcdn, sizeof(pcdn));
                 ctx.barrier();
                 PcMoeReduce8 pcred{dyp.bda, dout.bda, hidden, top_k};
                 ctx.dispatch(pipes.moe_reduce8, (hidden + 255) / 256, B, 1, &pcred, sizeof(pcred));

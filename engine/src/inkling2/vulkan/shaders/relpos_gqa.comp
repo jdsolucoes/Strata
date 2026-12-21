@@ -32,33 +32,6 @@ shared float s_rel[1025];
 shared float s_m[4];
 shared float s_s[4];
 shared vec4  s_o[4][32];
-#if !STRATA_USE_SUBGROUP_ARITH
-shared float s_dot[4][32];
-#endif
-
-// Reduce one float across the 32 lanes belonging to row wy (0..3) without barriers in subgroup mode.
-float row32_sum(float v, uint j, uint wy) {
-#if STRATA_USE_SUBGROUP_ARITH
-    if (gl_SubgroupSize <= 32u) {
-        return subgroupAdd(v);
-    }
-    // wave64: two wy rows (even, odd) share one 64-lane subgroup.
-    bool is_odd = ((wy & 1u) != 0u);
-    float d0 = subgroupAdd(is_odd ? 0.0 : v);
-    float d1 = subgroupAdd(is_odd ? v : 0.0);
-    return is_odd ? d1 : d0;
-#else
-    s_dot[wy][j] = v;
-    barrier();
-    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
-        if (j < stride) s_dot[wy][j] += s_dot[wy][j + stride];
-        barrier();
-    }
-    float res = s_dot[wy][0u];
-    barrier();
-    return res;
-#endif
-}
 
 void main() {
     int h = int(gl_WorkGroupID.x);

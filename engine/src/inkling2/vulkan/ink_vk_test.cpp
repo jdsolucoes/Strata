@@ -761,10 +761,10 @@ int main(int argc, char** argv) {
                 ctx.upload(b_meta, meta, sizeof(meta), err);
                 ctx.begin_cmd(err);
                 ink_vk::PcMoeGuSitu pcgu{b_desc.bda, b_x.bda, b_uexp.bda, b_uoff.bda, b_ucnt.bda, b_plist.bda, b_meta.bda, b_h.bda, D, I, 1};
-                ctx.dispatch(pipes.moe_gu_situ, static_cast<uint32_t>(I), 1, 1, &pcgu, sizeof(pcgu));
+                ctx.dispatch(pipes.moe_gu_situ, static_cast<uint32_t>((I + 3) / 4), 1, 1, &pcgu, sizeof(pcgu));
                 ctx.barrier();
                 ink_vk::PcMoeDn pcdn{b_desc.bda, b_w.bda, b_uexp.bda, b_uoff.bda, b_ucnt.bda, b_plist.bda, b_meta.bda, b_h.bda, b_y.bda, D, I};
-                ctx.dispatch(pipes.moe_dn, static_cast<uint32_t>(D / 2), 1, 1, &pcdn, sizeof(pcdn));
+                ctx.dispatch(pipes.moe_dn, static_cast<uint32_t>((D / 2 + 3) / 4), 1, 1, &pcdn, sizeof(pcdn));
                 ctx.submit_and_wait(err);
                 ctx.download(y_vk.data(), b_y, D * sizeof(float), err);
                 ctx.free_buf(b_body); ctx.free_buf(b_desc); ctx.free_buf(b_x); ctx.free_buf(b_h);

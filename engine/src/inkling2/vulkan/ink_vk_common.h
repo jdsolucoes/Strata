@@ -54,6 +54,8 @@ struct VkContext {
     uint32_t queue_family = 0;
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkCommandBuffer cmd_scratch = VK_NULL_HANDLE;
+    VkCommandBuffer cmd_decode = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     VkPipelineCache pipe_cache = VK_NULL_HANDLE;
     VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
@@ -88,6 +90,7 @@ struct VkContext {
     uint64_t ts_dropped = 0;
     struct TsSpan { const char* name; uint32_t q0, q1; };
     std::vector<TsSpan> ts_spans;
+    std::vector<uint64_t> ts_readback;
     struct ProfStat { double ms = 0.0; uint64_t calls = 0; };
     int prof_bucket = 0;  // 0 = prefill (B>1), 1 = decode (B==1)
     bool prof_in_batch = false;
@@ -118,23 +121,27 @@ struct VkContext {
         prof_in_batch = false;
     }
 
-    void prof_collect() {
-        if (!profile_enabled || ts_spans.empty() || ts_next == 0) return;
-        std::vector<uint64_t> ts(ts_next, 0);
+    void prof_collect_spans(const std::vector<TsSpan>& spans, uint32_t next_q) {
+        if (!profile_enabled || spans.empty() || next_q == 0) return;
+        if (ts_readback.size() < next_q) ts_readback.resize(next_q, 0);
         VkResult r = vkGetQueryPoolResults(
-            device, ts_pool, 0, ts_next, ts.size() * sizeof(uint64_t), ts.data(), sizeof(uint64_t),
+            device, ts_pool, 0, next_q, next_q * sizeof(uint64_t), ts_readback.data(), sizeof(uint64_t),
             VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
         if (r == VK_SUCCESS) {
             const uint64_t ts_mask = (ts_valid_bits >= 64u) ? ~0ULL : ((1ULL << ts_valid_bits) - 1ULL);
             const double ns_to_ms = static_cast<double>(dev_props.limits.timestampPeriod) * 1e-6;
             auto& tbl = prof_stats[prof_bucket];
-            for (const auto& sp : ts_spans) {
-                const uint64_t dt = (ts[sp.q1] - ts[sp.q0]) & ts_mask;
+            for (const auto& sp : spans) {
+                const uint64_t dt = (ts_readback[sp.q1] - ts_readback[sp.q0]) & ts_mask;
                 auto& st = tbl[sp.name];
                 st.ms += static_cast<double>(dt) * ns_to_ms;
                 st.calls += 1;
             }
         }
+    }
+
+    void prof_collect() {
+        prof_collect_spans(ts_spans, ts_next);
         ts_spans.clear();
         ts_next = 0;
     }
@@ -402,13 +409,17 @@ struct VkContext {
         r = vkCreateCommandPool(device, &cpci, nullptr, &cmd_pool);
         if (r != VK_SUCCESS) { err = "vkCreateCommandPool failed: " + vk_err_str(r); return false; }
 
+        VkCommandBuffer bufs[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
         VkCommandBufferAllocateInfo cbai{};
         cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
         cbai.commandPool = cmd_pool;
         cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        cbai.commandBufferCount = 1;
-        r = vkAllocateCommandBuffers(device, &cbai, &cmd);
+        cbai.commandBufferCount = 2;
+        r = vkAllocateCommandBuffers(device, &cbai, bufs);
         if (r != VK_SUCCESS) { err = "vkAllocateCommandBuffers failed: " + vk_err_str(r); return false; }
+        cmd_scratch = bufs[0];
+        cmd_decode = bufs[1];
+        cmd = cmd_scratch;
 
         VkFenceCreateInfo fci{};
         fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
@@ -599,7 +610,8 @@ struct VkContext {
         b.device_local = false;
     }
 
-    VkPipeline create_pipeline(const uint32_t* spv, size_t spv_bytes, std::string& err, const char* name = nullptr) {
+    VkPipeline create_pipeline(const uint32_t* spv, size_t spv_bytes, std::string& err,
+                               const char* name = nullptr, uint32_t spec_u32 = 0, bool use_spec = false) {
         VkShaderModuleCreateInfo smci{};
         smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
         smci.codeSize = spv_bytes;
@@ -612,12 +624,16 @@ struct VkContext {
             return VK_NULL_HANDLE;
         }
 
+        VkSpecializationMapEntry sme{0, 0, sizeof(uint32_t)};
+        VkSpecializationInfo si{1, &sme, sizeof(uint32_t), &spec_u32};
+
         VkComputePipelineCreateInfo cpci{};
         cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
         cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
         cpci.stage.module = sm;
         cpci.stage.pName = "main";
+        if (use_spec) cpci.stage.pSpecializationInfo = &si;
         cpci.layout = pipe_layout;
 
         VkPipeline pipe = VK_NULL_HANDLE;
@@ -634,6 +650,7 @@ struct VkContext {
 
     bool begin_cmd(std::string& err) {
         if (cmd_recording) return true;
+        cmd = cmd_scratch;
         VkResult r = vkResetCommandBuffer(cmd, 0);
         if (r != VK_SUCCESS) { err = "vkResetCommandBuffer failed: " + vk_err_str(r); return false; }
         VkCommandBufferBeginInfo bi{};
@@ -647,6 +664,63 @@ struct VkContext {
             ts_spans.clear();
         }
         cmd_recording = true;
+        return true;
+    }
+
+    bool begin_reusable_cmd(VkCommandBuffer target, std::string& err) {
+        if (cmd_recording && !submit_and_wait(err)) return false;
+        cmd = target;
+        VkResult r = vkResetCommandBuffer(cmd, 0);
+        if (r != VK_SUCCESS) { cmd = cmd_scratch; err = "vkResetCommandBuffer failed: " + vk_err_str(r); return false; }
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = 0;  // Reusable across sequential submissions after fence completion
+        r = vkBeginCommandBuffer(cmd, &bi);
+        if (r != VK_SUCCESS) { cmd = cmd_scratch; err = "vkBeginCommandBuffer failed: " + vk_err_str(r); return false; }
+        if (profile_enabled) {
+            vkCmdResetQueryPool(cmd, ts_pool, 0, kMaxTsQueries);
+            ts_next = 0;
+            ts_spans.clear();
+        }
+        cmd_recording = true;
+        return true;
+    }
+
+    bool end_reusable_cmd(std::vector<TsSpan>& saved_spans, uint32_t& saved_next, std::string& err) {
+        VkResult r = vkEndCommandBuffer(cmd);
+        cmd_recording = false;
+        cmd = cmd_scratch;
+        if (r != VK_SUCCESS) { err = "vkEndCommandBuffer failed: " + vk_err_str(r); return false; }
+        saved_spans = std::move(ts_spans);
+        saved_next = ts_next;
+        ts_spans.clear();
+        ts_next = 0;
+        return true;
+    }
+
+    bool submit_and_wait_cmd(VkCommandBuffer target, const std::vector<TsSpan>& spans, uint32_t next_q, std::string& err) {
+        VkResult r = vkResetFences(device, 1, &fence);
+        if (r != VK_SUCCESS) { err = "vkResetFences failed: " + vk_err_str(r); return false; }
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &target;
+        const auto ts0 = (profile_enabled && prof_in_batch) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        r = vkQueueSubmit(queue, 1, &si, fence);
+        if (profile_enabled && prof_in_batch) {
+            prof_submit_ms[prof_bucket] += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - ts0).count();
+            prof_submits[prof_bucket] += 1;
+        }
+        if (r != VK_SUCCESS) { err = "vkQueueSubmit failed: " + vk_err_str(r); return false; }
+        const auto tw0 = (profile_enabled && prof_in_batch) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        r = vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+        if (profile_enabled && prof_in_batch) {
+            prof_wait_ms[prof_bucket] += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tw0).count();
+        }
+        if (r != VK_SUCCESS) { err = "vkWaitForFences failed: " + vk_err_str(r); return false; }
+        prof_collect_spans(spans, next_q);
         return true;
     }
 

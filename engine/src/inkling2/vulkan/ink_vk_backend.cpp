@@ -458,6 +458,10 @@ private:
         expert_ram_bodies_.clear();
         vram_experts_loaded_ = 0;
         ram_experts_loaded_ = 0;
+        all_layers_vram_ = false;
+        decode_cmd_valid_ = false;
+        decode_ts_spans_.clear();
+        decode_ts_next_ = 0;
     }
 
     struct SlotStateBackup {
@@ -785,6 +789,7 @@ private:
         }
 
         layer_experts_buf_.resize(c_.n_phys);
+        all_layers_vram_ = true;
         for (int il = 0; il < c_.n_phys; ++il) {
             int n_v = 0;
             const InkVkExpertDev* row = expert_vram_descs_.data() + static_cast<size_t>(il) * c_.n_experts;
@@ -793,6 +798,7 @@ private:
             }
             layer_n_vram_[il] = n_v;
             layer_all_vram_[il] = (n_v == c_.n_experts);
+            if (!layer_all_vram_[il]) all_layers_vram_ = false;
             if (!ctx_.alloc_device(static_cast<size_t>(c_.n_experts) * sizeof(InkVkExpertDev), layer_experts_buf_[il], err)) return false;
             if (!ctx_.upload(layer_experts_buf_[il], row, static_cast<size_t>(c_.n_experts) * sizeof(InkVkExpertDev), err)) return false;
         }
@@ -809,7 +815,7 @@ private:
             ctx_.dispatch(pipes_.linear_sk, static_cast<uint32_t>(N), static_cast<uint32_t>((M + 3) / 4), 1, &pc, sizeof(pc));
         } else {
             PcLinearDense pc{x_bda, w.bda, y_bda, row_idx_bda, M, N, K, w.fmt, w.rows, row_off, ys};
-            ctx_.dispatch(pipes_.linear_dense, static_cast<uint32_t>((N + 1) / 2), static_cast<uint32_t>((M + 3) / 4), 1, &pc, sizeof(pc));
+            ctx_.dispatch(M == 1 ? pipes_.linear_dense_b1 : pipes_.linear_dense, static_cast<uint32_t>((N + 7) / 8), static_cast<uint32_t>((M + 3) / 4), 1, &pc, sizeof(pc));
         }
     }
 
@@ -942,6 +948,20 @@ private:
 
         int max_img_idx = -1;
         for (int b = 0; b < B; ++b) max_img_idx = std::max(max_img_idx, batch.img_embed_idx[b]);
+
+        // Reusable pre-recorded command buffer for full-VRAM B==1 decode:
+        // All 1,788 dispatches, push constants, barriers, and buffer addresses are invariant across tokens;
+        // only the persistently mapped host-coherent metadata buffers written above change per token.
+        const bool can_reuse_decode = (B == 1) && all_layers_vram_ && fuse_unembed && (n_want == 1) &&
+                                      (taps_out == nullptr) && (max_img_idx < 0) && !trace;
+        if (can_reuse_decode && decode_cmd_valid_) {
+            stat_selections_ += static_cast<uint64_t>(c_.n_visits) * static_cast<uint64_t>(c_.top_k);
+            slot_seq_len_[batch.slot_ids[0]] = std::max(slot_seq_len_[batch.slot_ids[0]], batch.pos[0] + 1);
+            if (!ctx_.submit_and_wait_cmd(ctx_.cmd_decode, decode_ts_spans_, decode_ts_next_, err)) return false;
+            std::memcpy(logits_out, ctx_.staging.mapped, fused_logits_b);
+            return true;
+        }
+
         if (max_img_idx >= 0 && batch.img_embeds != nullptr) {
             const size_t need_b = static_cast<size_t>(max_img_idx + 1) * D * 4;
             if (b_img_emb_.bytes < need_b) {
@@ -962,7 +982,22 @@ private:
         };
 
         // 1. Embeddings
-        if (!ctx_.begin_cmd(err)) return false;
+        const bool record_decode_cmd = can_reuse_decode && !decode_cmd_valid_;
+        struct DecodeCmdGuard {
+            VkContext& c;
+            bool active;
+            ~DecodeCmdGuard() {
+                if (active) {
+                    c.cmd_recording = false;
+                    c.cmd = c.cmd_scratch;
+                }
+            }
+        } decode_guard{ctx_, record_decode_cmd};
+        if (record_decode_cmd) {
+            if (!ctx_.begin_reusable_cmd(ctx_.cmd_decode, err)) return false;
+        } else {
+            if (!ctx_.begin_cmd(err)) return false;
+        }
         {
             const uint64_t img_bda = (max_img_idx >= 0 && batch.img_embeds != nullptr) ? b_img_emb_.bda : 0ul;
             PcEmbed pce{ref_embed_.bda, ref_embed_norm_.bda, b_tok_ids_.bda, b_img_idx_.bda, img_bda, b_cur_.bda,
@@ -1308,11 +1343,11 @@ private:
                 const uint32_t max_u = static_cast<uint32_t>(std::min(n_pairs, c_.n_experts));
                 PcMoeGuSitu pcgu{layer_experts_buf_[ip].bda, b_mlp_in_.bda, b_uexp_.bda, b_uoff_.bda, b_ucnt_.bda,
                                  b_pair_list_.bda, b_meta_.bda, b_h_act_.bda, D, c_.inter, c_.top_k};
-                ctx_.dispatch(pipes_.moe_gu_situ, static_cast<uint32_t>(c_.inter), max_u, 1, &pcgu, sizeof(pcgu));
+                ctx_.dispatch(B == 1 ? pipes_.moe_gu_situ_b1 : pipes_.moe_gu_situ, static_cast<uint32_t>((c_.inter + 3) / 4), max_u, 1, &pcgu, sizeof(pcgu));
                 ctx_.barrier();
                 PcMoeDn pcdn{layer_experts_buf_[ip].bda, b_topk_w_.bda, b_uexp_.bda, b_uoff_.bda, b_ucnt_.bda,
                              b_pair_list_.bda, b_meta_.bda, b_h_act_.bda, b_y_pairs_.bda, D, c_.inter};
-                ctx_.dispatch(pipes_.moe_dn, static_cast<uint32_t>(D / 2), max_u, 1, &pcdn, sizeof(pcdn));
+                ctx_.dispatch(B == 1 ? pipes_.moe_dn_b1 : pipes_.moe_dn, static_cast<uint32_t>((D / 2 + 3) / 4), max_u, 1, &pcdn, sizeof(pcdn));
                 ctx_.barrier();
             } else {
                 // Path 2 & 3: All-RAM or Hybrid VRAM + RAM layer
@@ -1337,11 +1372,11 @@ private:
                     if (n_vram_u > 0u) {
                         PcMoeGuSitu pcgu{layer_experts_buf_[ip].bda, b_mlp_in_.bda, b_uexp_.bda, b_uoff_.bda, b_ucnt_.bda,
                                          b_pair_list_.bda, b_meta_.bda, b_h_act_.bda, D, c_.inter, c_.top_k};
-                        ctx_.dispatch(pipes_.moe_gu_situ, static_cast<uint32_t>(c_.inter), n_vram_u, 1, &pcgu, sizeof(pcgu));
+                        ctx_.dispatch(B == 1 ? pipes_.moe_gu_situ_b1 : pipes_.moe_gu_situ, static_cast<uint32_t>((c_.inter + 3) / 4), n_vram_u, 1, &pcgu, sizeof(pcgu));
                         ctx_.barrier();
                         PcMoeDn pcdn{layer_experts_buf_[ip].bda, b_topk_w_.bda, b_uexp_.bda, b_uoff_.bda, b_ucnt_.bda,
                                      b_pair_list_.bda, b_meta_.bda, b_h_act_.bda, b_y_pairs_.bda, D, c_.inter};
-                        ctx_.dispatch(pipes_.moe_dn, static_cast<uint32_t>(D / 2), n_vram_u, 1, &pcdn, sizeof(pcdn));
+                        ctx_.dispatch(B == 1 ? pipes_.moe_dn_b1 : pipes_.moe_dn, static_cast<uint32_t>((D / 2 + 3) / 4), n_vram_u, 1, &pcdn, sizeof(pcdn));
                         ctx_.barrier();
                     }
                 } else {
@@ -1352,11 +1387,11 @@ private:
                         if (!ctx_.begin_cmd(err)) return false;
                         PcMoeGuSitu pcgu{layer_experts_buf_[ip].bda, b_mlp_in_.bda, b_uexp_.bda, b_uoff_.bda, b_ucnt_.bda,
                                          b_pair_list_.bda, b_meta_.bda, b_h_act_.bda, D, c_.inter, c_.top_k};
-                        ctx_.dispatch(pipes_.moe_gu_situ, static_cast<uint32_t>(c_.inter), n_vram_u, 1, &pcgu, sizeof(pcgu));
+                        ctx_.dispatch(B == 1 ? pipes_.moe_gu_situ_b1 : pipes_.moe_gu_situ, static_cast<uint32_t>((c_.inter + 3) / 4), n_vram_u, 1, &pcgu, sizeof(pcgu));
                         ctx_.barrier();
                         PcMoeDn pcdn{layer_experts_buf_[ip].bda, b_topk_w_.bda, b_uexp_.bda, b_uoff_.bda, b_ucnt_.bda,
                                      b_pair_list_.bda, b_meta_.bda, b_h_act_.bda, b_y_pairs_.bda, D, c_.inter};
-                        ctx_.dispatch(pipes_.moe_dn, static_cast<uint32_t>(D / 2), n_vram_u, 1, &pcdn, sizeof(pcdn));
+                        ctx_.dispatch(B == 1 ? pipes_.moe_dn_b1 : pipes_.moe_dn, static_cast<uint32_t>((D / 2 + 3) / 4), n_vram_u, 1, &pcdn, sizeof(pcdn));
                         if (!ctx_.submit_async(err)) return false;
                         gpu_inflight = true;
                     }
@@ -1472,7 +1507,14 @@ private:
             ctx_.barrier();
             ctx_.copy_buf(b_logits_.buf, 0, ctx_.staging.buf, 0, fused_logits_b);
             ctx_.barrier_host_read();
-            if (!ctx_.submit_and_wait(err)) return false;
+            if (record_decode_cmd) {
+                if (!ctx_.end_reusable_cmd(decode_ts_spans_, decode_ts_next_, err)) return false;
+                decode_guard.active = false;
+                decode_cmd_valid_ = true;
+                if (!ctx_.submit_and_wait_cmd(ctx_.cmd_decode, decode_ts_spans_, decode_ts_next_, err)) return false;
+            } else {
+                if (!ctx_.submit_and_wait(err)) return false;
+            }
             std::memcpy(logits_out, ctx_.staging.mapped, fused_logits_b);
             return true;
         }
@@ -1567,6 +1609,10 @@ private:
     std::vector<InkVkExpertDev> expert_vram_descs_;
     std::vector<VkBuf> layer_experts_buf_;
     std::vector<bool> layer_all_vram_;
+    bool all_layers_vram_ = false;
+    bool decode_cmd_valid_ = false;
+    std::vector<VkContext::TsSpan> decode_ts_spans_;
+    uint32_t decode_ts_next_ = 0;
     std::vector<int> layer_n_vram_;
     std::vector<std::vector<uint8_t>> expert_ram_bodies_;
     std::vector<float> cold_gu_buf_;

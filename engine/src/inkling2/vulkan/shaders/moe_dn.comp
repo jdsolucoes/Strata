@@ -1,9 +1,11 @@
 // moe_dn.comp - Native .strata MoE Down projection (SF4, MX8, paired-2-row S1_25..S8_K) + topk_w scaling
-// Grid: (hidden / 2, max_uexp, 1), local_size_x = 64.
+// Grid: (ceil(hidden / 8), max_uexp, 1), local_size = (32, 4, 1) -> 1 warp per row-pair (8 output rows/WG),
+// zero-barrier row32_sum reduction, kDecode1 specialization for minimal VGPR pressure on both wave32 and wave64.
 #version 460
 #include "common.glsl"
 
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(constant_id = 0) const uint kDecode1 = 0u;
 
 layout(buffer_reference, scalar, buffer_reference_align = 8) buffer ExpertDevBuf {
     uint64_t body_bda;
@@ -27,12 +29,13 @@ layout(push_constant, scalar) uniform PC {
 } pc;
 
 void main() {
-    int rp = int(gl_WorkGroupID.x);
+    uint lane = gl_LocalInvocationID.x;
+    uint wy = gl_LocalInvocationID.y;
+    int rp = int(gl_WorkGroupID.x) * 4 + int(wy);
     int y = int(gl_WorkGroupID.y);
-    uint tid = gl_LocalInvocationID.x;
 
     U32Buf meta = U32Buf(pc.meta_bda);
-    if (2 * rp >= pc.hidden || uint(y) >= meta.d[0u]) return;
+    if (int(gl_WorkGroupID.x) * 8 >= pc.hidden || uint(y) >= meta.d[0u]) return;
 
     int e = I32Buf(pc.uexp_bda).d[uint(y)];
     int off = I32Buf(pc.uoff_bda).d[uint(y)];
@@ -43,10 +46,129 @@ void main() {
     uint64_t body_bda = ed.body_bda;
     if (body_bda == 0ul) return;
 
+    bool active_rp = (2 * rp < pc.hidden);
+    int rp_safe = active_rp ? rp : (pc.hidden / 2 - 1);
+
     int dn_code = int(ed.dn_code);
     uint64_t dn_bda = body_bda + uint64_t(ed.dn_off);
     F32Buf topk_w = F32Buf(pc.topk_w_bda);
 
+    if (kDecode1 != 0u) {
+        for (int t0 = 0; t0 < n; ++t0) {
+            uint pid0 = uint(pair_list.d[uint(off + t0)]);
+            uint64_t hbda0 = pc.h_act_bda + uint64_t(pid0) * uint64_t(pc.inter) * 4ul;
+            float a0 = 0.0;
+            float a1 = 0.0;
+
+            if (dn_code == FMT_SF4) {
+                F32Buf h0 = F32Buf(hbda0);
+                F32Buf hdr = F32Buf(body_bda);
+                float outer_sc = hdr.d[2u] / hdr.d[3u];
+                uint64_t row_p_b = uint64_t(pc.inter >> 1);
+                uint64_t row_s_b = uint64_t(pc.inter >> 4);
+                uint64_t w2_s_bda = dn_bda + uint64_t(pc.hidden) * row_p_b;
+                U8Buf p0 = U8Buf(dn_bda + uint64_t(2 * rp_safe) * row_p_b);
+                U8Buf p1 = U8Buf(dn_bda + uint64_t(2 * rp_safe + 1) * row_p_b);
+                U8Buf s0 = U8Buf(w2_s_bda + uint64_t(2 * rp_safe) * row_s_b);
+                U8Buf s1 = U8Buf(w2_s_bda + uint64_t(2 * rp_safe + 1) * row_s_b);
+                uint n_blk = uint(pc.inter) >> 4u;
+                for (uint blk = lane; blk < n_blk; blk += 32u) {
+                    float sc0 = e4m3_to_f32(uint(s0.d[blk])) * outer_sc;
+                    float sc1 = e4m3_to_f32(uint(s1.d[blk])) * outer_sc;
+                    uint pbase = blk * 8u;
+                    uint kbase = blk << 4u;
+                    float b0 = 0.0, b1 = 0.0;
+                    for (uint j = 0u; j < 8u; ++j) {
+                        uint byte0 = uint(p0.d[pbase + j]);
+                        uint byte1 = uint(p1.d[pbase + j]);
+                        uint k0 = kbase + j * 2u;
+                        float hv0 = h0.d[k0], hv1 = h0.d[k0 + 1u];
+                        b0 += kE2M1[byte0 & 15u] * hv0 + kE2M1[byte0 >> 4u] * hv1;
+                        b1 += kE2M1[byte1 & 15u] * hv0 + kE2M1[byte1 >> 4u] * hv1;
+                    }
+                    a0 += b0 * sc0; a1 += b1 * sc1;
+                }
+            } else if (dn_code == FMT_MX8) {
+                F32Buf h0 = F32Buf(hbda0);
+                uint64_t row_w_b = uint64_t(pc.inter);
+                uint64_t row_s_b = uint64_t(pc.inter >> 5);
+                uint64_t w2_s_bda = dn_bda + uint64_t(pc.hidden) * row_w_b;
+                U8Buf w0 = U8Buf(dn_bda + uint64_t(2 * rp_safe) * row_w_b);
+                U8Buf w1 = U8Buf(dn_bda + uint64_t(2 * rp_safe + 1) * row_w_b);
+                U8Buf s0 = U8Buf(w2_s_bda + uint64_t(2 * rp_safe) * row_s_b);
+                U8Buf s1 = U8Buf(w2_s_bda + uint64_t(2 * rp_safe + 1) * row_s_b);
+                uint n_blk = uint(pc.inter) >> 5u;
+                for (uint blk = lane; blk < n_blk; blk += 32u) {
+                    float sc0 = ue8m0_to_f32(uint(s0.d[blk]));
+                    float sc1 = ue8m0_to_f32(uint(s1.d[blk]));
+                    uint kbase = blk << 5u;
+                    float b0 = 0.0, b1 = 0.0;
+                    for (uint j = 0u; j < 32u; ++j) {
+                        uint k = kbase + j;
+                        float hv = h0.d[k];
+                        b0 += e4m3_to_f32(uint(w0.d[k])) * hv;
+                        b1 += e4m3_to_f32(uint(w1.d[k])) * hv;
+                    }
+                    a0 += b0 * sc0; a1 += b1 * sc1;
+                }
+            } else {
+                uint sb_per_pair = uint(2 * pc.inter) >> 8u;
+                uint sb_b = sk_sb_bytes(dn_code);
+                uint sub_per_row = uint(pc.inter) >> 6u;
+                uint64_t pair_bda = dn_bda + uint64_t(rp_safe) * uint64_t(sb_per_pair) * uint64_t(sb_b);
+                F32x4Buf h0_4 = F32x4Buf(hbda0);
+                uint sub = lane >> 3u;
+                uint lane8_2 = (lane & 7u) << 1u;
+
+                if (dn_code == FMT_S2) {
+                    for (uint s = 0u; s < sb_per_pair; ++s) {
+                        uint sub_global = (s << 2u) + sub;
+                        bool is_r0 = (sub_global < sub_per_row);
+                        uint k4 = ((is_r0 ? sub_global : (sub_global - sub_per_row)) << 4u) + lane8_2;
+                        vec4 hv0 = h0_4.d[k4], hv1 = h0_4.d[k4 + 1u];
+                        float hsum = (hv0.x + hv0.y) + (hv0.z + hv0.w) + (hv1.x + hv1.y) + (hv1.z + hv1.w);
+                        float d = sk_dot8_s2(pair_bda + uint64_t(s) * 70ul, lane, hv0, hv1, hsum);
+                        if (is_r0) a0 += d; else a1 += d;
+                    }
+                } else if (dn_code == FMT_S3) {
+                    for (uint s = 0u; s < sb_per_pair; ++s) {
+                        uint sub_global = (s << 2u) + sub;
+                        bool is_r0 = (sub_global < sub_per_row);
+                        uint k4 = ((is_r0 ? sub_global : (sub_global - sub_per_row)) << 4u) + lane8_2;
+                        vec4 hv0 = h0_4.d[k4], hv1 = h0_4.d[k4 + 1u];
+                        float hsum = (hv0.x + hv0.y) + (hv0.z + hv0.w) + (hv1.x + hv1.y) + (hv1.z + hv1.w);
+                        float d = sk_dot8_s3(pair_bda + uint64_t(s) * 102ul, lane, hv0, hv1, hsum);
+                        if (is_r0) a0 += d; else a1 += d;
+                    }
+                } else {
+                    for (uint s = 0u; s < sb_per_pair; ++s) {
+                        vec4 w0, w1;
+                        sk_decode8(pair_bda + uint64_t(s) * uint64_t(sb_b), dn_code, lane, w0, w1);
+                        uint sub_global = (s << 2u) + sub;
+                        if (sub_global < sub_per_row) {
+                            uint k4 = (sub_global << 4u) + lane8_2;
+                            a0 += dot(w0, h0_4.d[k4]) + dot(w1, h0_4.d[k4 + 1u]);
+                        } else {
+                            uint k4 = ((sub_global - sub_per_row) << 4u) + lane8_2;
+                            a1 += dot(w0, h0_4.d[k4]) + dot(w1, h0_4.d[k4 + 1u]);
+                        }
+                    }
+                }
+            }
+
+            float v0 = row32_sum(a0, lane, wy);
+            float v1 = row32_sum(a1, lane, wy);
+            if (lane == 0u && active_rp) {
+                float rw = topk_w.d[pid0];
+                F32Buf yp = F32Buf(pc.y_pairs_bda + (uint64_t(pid0) * uint64_t(pc.hidden) + uint64_t(2 * rp)) * 4ul);
+                yp.d[0u] = v0 * rw;
+                yp.d[1u] = v1 * rw;
+            }
+        }
+        return;
+    }
+
+    // Batched / prefill path (kDecode1 == 0)
     for (int t0 = 0; t0 < n; t0 += 4) {
         int mm = min(4, n - t0);
         uint pid[4];
@@ -70,13 +192,13 @@ void main() {
             uint64_t row_p_b = uint64_t(pc.inter >> 1);
             uint64_t row_s_b = uint64_t(pc.inter >> 4);
             uint64_t w2_s_bda = dn_bda + uint64_t(pc.hidden) * row_p_b;
-            U8Buf p0 = U8Buf(dn_bda + uint64_t(2 * rp) * row_p_b);
-            U8Buf p1 = U8Buf(dn_bda + uint64_t(2 * rp + 1) * row_p_b);
-            U8Buf s0 = U8Buf(w2_s_bda + uint64_t(2 * rp) * row_s_b);
-            U8Buf s1 = U8Buf(w2_s_bda + uint64_t(2 * rp + 1) * row_s_b);
+            U8Buf p0 = U8Buf(dn_bda + uint64_t(2 * rp_safe) * row_p_b);
+            U8Buf p1 = U8Buf(dn_bda + uint64_t(2 * rp_safe + 1) * row_p_b);
+            U8Buf s0 = U8Buf(w2_s_bda + uint64_t(2 * rp_safe) * row_s_b);
+            U8Buf s1 = U8Buf(w2_s_bda + uint64_t(2 * rp_safe + 1) * row_s_b);
 
             uint n_blk = uint(pc.inter) >> 4u;
-            for (uint blk = tid; blk < n_blk; blk += 64u) {
+            for (uint blk = lane; blk < n_blk; blk += 32u) {
                 float sc0 = e4m3_to_f32(uint(s0.d[blk])) * outer_sc;
                 float sc1 = e4m3_to_f32(uint(s1.d[blk])) * outer_sc;
                 uint pbase = blk * 8u;
@@ -104,13 +226,13 @@ void main() {
             uint64_t row_w_b = uint64_t(pc.inter);
             uint64_t row_s_b = uint64_t(pc.inter >> 5);
             uint64_t w2_s_bda = dn_bda + uint64_t(pc.hidden) * row_w_b;
-            U8Buf w0 = U8Buf(dn_bda + uint64_t(2 * rp) * row_w_b);
-            U8Buf w1 = U8Buf(dn_bda + uint64_t(2 * rp + 1) * row_w_b);
-            U8Buf s0 = U8Buf(w2_s_bda + uint64_t(2 * rp) * row_s_b);
-            U8Buf s1 = U8Buf(w2_s_bda + uint64_t(2 * rp + 1) * row_s_b);
+            U8Buf w0 = U8Buf(dn_bda + uint64_t(2 * rp_safe) * row_w_b);
+            U8Buf w1 = U8Buf(dn_bda + uint64_t(2 * rp_safe + 1) * row_w_b);
+            U8Buf s0 = U8Buf(w2_s_bda + uint64_t(2 * rp_safe) * row_s_b);
+            U8Buf s1 = U8Buf(w2_s_bda + uint64_t(2 * rp_safe + 1) * row_s_b);
 
             uint n_blk = uint(pc.inter) >> 5u;
-            for (uint blk = tid; blk < n_blk; blk += 64u) {
+            for (uint blk = lane; blk < n_blk; blk += 32u) {
                 float sc0 = ue8m0_to_f32(uint(s0.d[blk]));
                 float sc1 = ue8m0_to_f32(uint(s1.d[blk]));
                 uint kbase = blk << 5u;
@@ -134,81 +256,85 @@ void main() {
             uint sb_per_pair = uint(2 * pc.inter) >> 8u;
             uint sb_b = sk_sb_bytes(dn_code);
             uint sub_per_row = uint(pc.inter) >> 6u;
-            uint64_t pair_bda = dn_bda + uint64_t(rp) * uint64_t(sb_per_pair) * uint64_t(sb_b);
+            uint64_t pair_bda = dn_bda + uint64_t(rp_safe) * uint64_t(sb_per_pair) * uint64_t(sb_b);
 
             F32x4Buf h0_4 = F32x4Buf(hbda[0]);
             F32x4Buf h1_4 = F32x4Buf(mm > 1 ? hbda[1] : hbda[0]);
             F32x4Buf h2_4 = F32x4Buf(mm > 2 ? hbda[2] : hbda[0]);
             F32x4Buf h3_4 = F32x4Buf(mm > 3 ? hbda[3] : hbda[0]);
-            uint sub = tid >> 4u;
-            uint lane16 = tid & 15u;
+            uint sub = lane >> 3u;
+            uint lane8_2 = (lane & 7u) << 1u;
 
             if (dn_code == FMT_S2) {
                 for (uint s = 0u; s < sb_per_pair; ++s) {
-                    vec4 wv = sk_decode4_s2(pair_bda + uint64_t(s) * 70ul, tid);
+                    vec4 w0, w1;
+                    sk_decode8_s2(pair_bda + uint64_t(s) * 70ul, lane, w0, w1);
                     uint sub_global = (s << 2u) + sub;
                     if (sub_global < sub_per_row) {
-                        uint k4 = (sub_global << 4u) + lane16;
-                        a0[0] += dot(wv, h0_4.d[k4]);
-                        if (mm > 1) a0[1] += dot(wv, h1_4.d[k4]);
-                        if (mm > 2) a0[2] += dot(wv, h2_4.d[k4]);
-                        if (mm > 3) a0[3] += dot(wv, h3_4.d[k4]);
+                        uint k4 = (sub_global << 4u) + lane8_2;
+                        a0[0] += dot(w0, h0_4.d[k4]) + dot(w1, h0_4.d[k4 + 1u]);
+                        if (mm > 1) a0[1] += dot(w0, h1_4.d[k4]) + dot(w1, h1_4.d[k4 + 1u]);
+                        if (mm > 2) a0[2] += dot(w0, h2_4.d[k4]) + dot(w1, h2_4.d[k4 + 1u]);
+                        if (mm > 3) a0[3] += dot(w0, h3_4.d[k4]) + dot(w1, h3_4.d[k4 + 1u]);
                     } else {
-                        uint k4 = ((sub_global - sub_per_row) << 4u) + lane16;
-                        a1[0] += dot(wv, h0_4.d[k4]);
-                        if (mm > 1) a1[1] += dot(wv, h1_4.d[k4]);
-                        if (mm > 2) a1[2] += dot(wv, h2_4.d[k4]);
-                        if (mm > 3) a1[3] += dot(wv, h3_4.d[k4]);
+                        uint k4 = ((sub_global - sub_per_row) << 4u) + lane8_2;
+                        a1[0] += dot(w0, h0_4.d[k4]) + dot(w1, h0_4.d[k4 + 1u]);
+                        if (mm > 1) a1[1] += dot(w0, h1_4.d[k4]) + dot(w1, h1_4.d[k4 + 1u]);
+                        if (mm > 2) a1[2] += dot(w0, h2_4.d[k4]) + dot(w1, h2_4.d[k4 + 1u]);
+                        if (mm > 3) a1[3] += dot(w0, h3_4.d[k4]) + dot(w1, h3_4.d[k4 + 1u]);
                     }
                 }
             } else if (dn_code == FMT_S3) {
                 for (uint s = 0u; s < sb_per_pair; ++s) {
-                    vec4 wv = sk_decode4_s3(pair_bda + uint64_t(s) * 102ul, tid);
+                    vec4 w0, w1;
+                    sk_decode8_s3(pair_bda + uint64_t(s) * 102ul, lane, w0, w1);
                     uint sub_global = (s << 2u) + sub;
                     if (sub_global < sub_per_row) {
-                        uint k4 = (sub_global << 4u) + lane16;
-                        a0[0] += dot(wv, h0_4.d[k4]);
-                        if (mm > 1) a0[1] += dot(wv, h1_4.d[k4]);
-                        if (mm > 2) a0[2] += dot(wv, h2_4.d[k4]);
-                        if (mm > 3) a0[3] += dot(wv, h3_4.d[k4]);
+                        uint k4 = (sub_global << 4u) + lane8_2;
+                        a0[0] += dot(w0, h0_4.d[k4]) + dot(w1, h0_4.d[k4 + 1u]);
+                        if (mm > 1) a0[1] += dot(w0, h1_4.d[k4]) + dot(w1, h1_4.d[k4 + 1u]);
+                        if (mm > 2) a0[2] += dot(w0, h2_4.d[k4]) + dot(w1, h2_4.d[k4 + 1u]);
+                        if (mm > 3) a0[3] += dot(w0, h3_4.d[k4]) + dot(w1, h3_4.d[k4 + 1u]);
                     } else {
-                        uint k4 = ((sub_global - sub_per_row) << 4u) + lane16;
-                        a1[0] += dot(wv, h0_4.d[k4]);
-                        if (mm > 1) a1[1] += dot(wv, h1_4.d[k4]);
-                        if (mm > 2) a1[2] += dot(wv, h2_4.d[k4]);
-                        if (mm > 3) a1[3] += dot(wv, h3_4.d[k4]);
+                        uint k4 = ((sub_global - sub_per_row) << 4u) + lane8_2;
+                        a1[0] += dot(w0, h0_4.d[k4]) + dot(w1, h0_4.d[k4 + 1u]);
+                        if (mm > 1) a1[1] += dot(w0, h1_4.d[k4]) + dot(w1, h1_4.d[k4 + 1u]);
+                        if (mm > 2) a1[2] += dot(w0, h2_4.d[k4]) + dot(w1, h2_4.d[k4 + 1u]);
+                        if (mm > 3) a1[3] += dot(w0, h3_4.d[k4]) + dot(w1, h3_4.d[k4 + 1u]);
                     }
                 }
             } else {
                 for (uint s = 0u; s < sb_per_pair; ++s) {
-                    vec4 wv = sk_decode4(pair_bda + uint64_t(s) * uint64_t(sb_b), dn_code, tid);
+                    vec4 w0, w1;
+                    sk_decode8(pair_bda + uint64_t(s) * uint64_t(sb_b), dn_code, lane, w0, w1);
                     uint sub_global = (s << 2u) + sub;
                     if (sub_global < sub_per_row) {
-                        uint k4 = (sub_global << 4u) + lane16;
-                        a0[0] += dot(wv, h0_4.d[k4]);
-                        if (mm > 1) a0[1] += dot(wv, h1_4.d[k4]);
-                        if (mm > 2) a0[2] += dot(wv, h2_4.d[k4]);
-                        if (mm > 3) a0[3] += dot(wv, h3_4.d[k4]);
+                        uint k4 = (sub_global << 4u) + lane8_2;
+                        a0[0] += dot(w0, h0_4.d[k4]) + dot(w1, h0_4.d[k4 + 1u]);
+                        if (mm > 1) a0[1] += dot(w0, h1_4.d[k4]) + dot(w1, h1_4.d[k4 + 1u]);
+                        if (mm > 2) a0[2] += dot(w0, h2_4.d[k4]) + dot(w1, h2_4.d[k4 + 1u]);
+                        if (mm > 3) a0[3] += dot(w0, h3_4.d[k4]) + dot(w1, h3_4.d[k4 + 1u]);
                     } else {
-                        uint k4 = ((sub_global - sub_per_row) << 4u) + lane16;
-                        a1[0] += dot(wv, h0_4.d[k4]);
-                        if (mm > 1) a1[1] += dot(wv, h1_4.d[k4]);
-                        if (mm > 2) a1[2] += dot(wv, h2_4.d[k4]);
-                        if (mm > 3) a1[3] += dot(wv, h3_4.d[k4]);
+                        uint k4 = ((sub_global - sub_per_row) << 4u) + lane8_2;
+                        a1[0] += dot(w0, h0_4.d[k4]) + dot(w1, h0_4.d[k4 + 1u]);
+                        if (mm > 1) a1[1] += dot(w0, h1_4.d[k4]) + dot(w1, h1_4.d[k4 + 1u]);
+                        if (mm > 2) a1[2] += dot(w0, h2_4.d[k4]) + dot(w1, h2_4.d[k4 + 1u]);
+                        if (mm > 3) a1[3] += dot(w0, h3_4.d[k4]) + dot(w1, h3_4.d[k4 + 1u]);
                     }
                 }
             }
         }
 
         for (int i = 0; i < mm; ++i) {
-            float v0 = wg_sum(a0[i]);
-            float v1 = wg_sum(a1[i]);
-            if (tid == 0u) {
+            float v0 = row32_sum(a0[i], lane, wy);
+            float v1 = row32_sum(a1[i], lane, wy);
+            if (lane == 0u && active_rp) {
                 float rw = topk_w.d[pid[i]];
                 F32Buf yp = F32Buf(pc.y_pairs_bda + (uint64_t(pid[i]) * uint64_t(pc.hidden) + uint64_t(2 * rp)) * 4ul);
                 yp.d[0u] = v0 * rw;
                 yp.d[1u] = v1 * rw;
             }
         }
+        if (t0 + 4 < n) barrier();
     }
 }

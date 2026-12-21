@@ -85,6 +85,17 @@ uint wg_min_u32(uint v) {
     return mn;
 }
 
+// Zero-barrier 32-lane row reduction for local_size = (32, 4, 1) workgroups (works on wave32 and wave64).
+float row32_sum(float v, uint lane, uint wy) {
+    if (gl_SubgroupSize <= 32u) {
+        return subgroupAdd(v);
+    }
+    bool is_odd = ((wy & 1u) != 0u);
+    float d0 = subgroupAdd(is_odd ? 0.0 : v);
+    float d1 = subgroupAdd(is_odd ? v : 0.0);
+    return is_odd ? d1 : d0;
+}
+
 #else
 
 #ifndef STRATA_WG_SIZE
@@ -131,6 +142,20 @@ uint wg_min_u32(uint v) {
     uint mn = g_wg_ured[0u];
     barrier();
     return mn;
+}
+
+shared float g_row32_red[4][32];
+
+float row32_sum(float v, uint lane, uint wy) {
+    g_row32_red[wy][lane] = v;
+    barrier();
+    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) g_row32_red[wy][lane] += g_row32_red[wy][lane + stride];
+        barrier();
+    }
+    float res = g_row32_red[wy][0u];
+    barrier();
+    return res;
 }
 
 #endif
@@ -401,6 +426,94 @@ vec4 sk_decode4(uint64_t sb_addr, int code, uint tid) {
     if (code == FMT_S1_5)  return sk_decode4_s15(sb_addr, tid);
     if (code == FMT_S1_25) return sk_decode4_s125(sb_addr, tid);
     return vec4(0.0);
+}
+
+// Packed 8-element S_K decoders for 32-lane warp (lane in [0..31] -> elements j = 8*lane + 0..7, all in sub = lane >> 3).
+// Halves superblock header loads and coalesces full 16-bit/8-bit payload words across 32 lanes.
+
+void sk_decode8_s2(uint64_t sb_addr, uint lane, out vec4 w0, out vec4 w1) {
+    float eff = sk_load_sub_scale(sb_addr, lane >> 3u);
+    uint b16 = uint(U16Buf(sb_addr + 6ul).d[lane]);
+    w0 = (vec4(float(b16 & 3u), float((b16 >> 2u) & 3u),
+               float((b16 >> 4u) & 3u), float((b16 >> 6u) & 3u)) - 1.5) * eff;
+    w1 = (vec4(float((b16 >> 8u) & 3u), float((b16 >> 10u) & 3u),
+               float((b16 >> 12u) & 3u), float(b16 >> 14u)) - 1.5) * eff;
+}
+
+void sk_decode8_s3(uint64_t sb_addr, uint lane, out vec4 w0, out vec4 w1) {
+    float eff = sk_load_sub_scale(sb_addr, lane >> 3u);
+    uint64_t pl_addr = sb_addr + 6ul;
+    uint b16 = uint(U16Buf(pl_addr).d[lane]);
+    uint hb = uint(U8Buf(pl_addr + 64ul).d[lane]);
+    uint q0 = (b16 & 3u)          | ((hb & 1u) << 2u);
+    uint q1 = ((b16 >> 2u) & 3u)  | (((hb >> 1u) & 1u) << 2u);
+    uint q2 = ((b16 >> 4u) & 3u)  | (((hb >> 2u) & 1u) << 2u);
+    uint q3 = ((b16 >> 6u) & 3u)  | (((hb >> 3u) & 1u) << 2u);
+    uint q4 = ((b16 >> 8u) & 3u)  | (((hb >> 4u) & 1u) << 2u);
+    uint q5 = ((b16 >> 10u) & 3u) | (((hb >> 5u) & 1u) << 2u);
+    uint q6 = ((b16 >> 12u) & 3u) | (((hb >> 6u) & 1u) << 2u);
+    uint q7 = (b16 >> 14u)        | (((hb >> 7u) & 1u) << 2u);
+    w0 = (vec4(float(q0), float(q1), float(q2), float(q3)) - 3.5) * eff;
+    w1 = (vec4(float(q4), float(q5), float(q6), float(q7)) - 3.5) * eff;
+}
+
+void sk_decode8(uint64_t sb_addr, int code, uint lane, out vec4 w0, out vec4 w1) {
+    if (code == FMT_S2) { sk_decode8_s2(sb_addr, lane, w0, w1); return; }
+    if (code == FMT_S3) { sk_decode8_s3(sb_addr, lane, w0, w1); return; }
+    w0 = sk_decode4(sb_addr, code, lane << 1u);
+    w1 = sk_decode4(sb_addr, code, (lane << 1u) + 1u);
+}
+
+// Low-register half-by-half 4-element unpackers from 8-weight lane payload words (for 2-row/gate+up x-reuse).
+vec4 sk_unpack4_s2_lo(uint b16, float eff) {
+    return (vec4(float(b16 & 3u), float((b16 >> 2u) & 3u),
+                 float((b16 >> 4u) & 3u), float((b16 >> 6u) & 3u)) - 1.5) * eff;
+}
+vec4 sk_unpack4_s2_hi(uint b16, float eff) {
+    return (vec4(float((b16 >> 8u) & 3u), float((b16 >> 10u) & 3u),
+                 float((b16 >> 12u) & 3u), float(b16 >> 14u)) - 1.5) * eff;
+}
+vec4 sk_unpack4_s3_lo(uint b16, uint hb, float eff) {
+    return (vec4(float((b16 & 3u)          | ((hb & 1u) << 2u)),
+                 float(((b16 >> 2u) & 3u)  | (((hb >> 1u) & 1u) << 2u)),
+                 float(((b16 >> 4u) & 3u)  | (((hb >> 2u) & 1u) << 2u)),
+                 float(((b16 >> 6u) & 3u)  | (((hb >> 3u) & 1u) << 2u))) - 3.5) * eff;
+}
+vec4 sk_unpack4_s3_hi(uint b16, uint hb, float eff) {
+    return (vec4(float(((b16 >> 8u) & 3u)  | (((hb >> 4u) & 1u) << 2u)),
+                 float(((b16 >> 10u) & 3u) | (((hb >> 5u) & 1u) << 2u)),
+                 float(((b16 >> 12u) & 3u) | (((hb >> 6u) & 1u) << 2u)),
+                 float((b16 >> 14u)        | (((hb >> 7u) & 1u) << 2u))) - 3.5) * eff;
+}
+
+// Fused 8-weight S2/S3 dot product: factors out -bias*xsum and *eff (1 fmul + 1 fma vs 8 fsub + 8 fmul)
+// and processes 4 weights at a time to halve peak live weight registers.
+float sk_dot8_s2(uint64_t sb_addr, uint lane, vec4 xv0, vec4 xv1, float xsum) {
+    float eff = sk_load_sub_scale(sb_addr, lane >> 3u);
+    uint b16 = uint(U16Buf(sb_addr + 6ul).d[lane]);
+    vec4 q0 = vec4(float(b16 & 3u), float((b16 >> 2u) & 3u),
+                   float((b16 >> 4u) & 3u), float((b16 >> 6u) & 3u));
+    float acc = dot(q0, xv0);
+    vec4 q1 = vec4(float((b16 >> 8u) & 3u), float((b16 >> 10u) & 3u),
+                   float((b16 >> 12u) & 3u), float(b16 >> 14u));
+    return (acc + dot(q1, xv1) - 1.5 * xsum) * eff;
+}
+
+float sk_dot8_s3(uint64_t sb_addr, uint lane, vec4 xv0, vec4 xv1, float xsum) {
+    float eff = sk_load_sub_scale(sb_addr, lane >> 3u);
+    uint64_t pl_addr = sb_addr + 6ul;
+    uint b16 = uint(U16Buf(pl_addr).d[lane]);
+    uint hb = uint(U8Buf(pl_addr + 64ul).d[lane]);
+    vec4 q0 = vec4(float((b16 & 3u)          | ((hb & 1u) << 2u)),
+                   float(((b16 >> 2u) & 3u)  | (((hb >> 1u) & 1u) << 2u)),
+                   float(((b16 >> 4u) & 3u)  | (((hb >> 2u) & 1u) << 2u)),
+                   float(((b16 >> 6u) & 3u)  | (((hb >> 3u) & 1u) << 2u)));
+    float acc = dot(q0, xv0);
+    vec4 q1 = vec4(float(((b16 >> 8u) & 3u)  | (((hb >> 4u) & 1u) << 2u)),
+                   float(((b16 >> 10u) & 3u) | (((hb >> 5u) & 1u) << 2u)),
+                   float(((b16 >> 12u) & 3u) | (((hb >> 6u) & 1u) << 2u)),
+                   float((b16 >> 14u)        | (((hb >> 7u) & 1u) << 2u)));
+    return (acc + dot(q1, xv1) - 3.5 * xsum) * eff;
 }
 
 // Decode 1 weight at element j in [0..255] from a super-block at 64-bit device address sb_addr.
